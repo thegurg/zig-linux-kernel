@@ -3,8 +3,8 @@
 **Purpose:** describe what zig-kernel is, the constraints it is built under,
 which milestones are implemented, and how the source tree is organized.
 
-**Implementation status:** M0-M19 are implemented and validated through the
-QEMU test flow. M20 is planned. See the per-subsystem documents for the exact
+**Implementation status:** M0-M20 are implemented and validated through the
+QEMU test flow. M21 is planned. See the per-subsystem documents for the exact
 status of individual features.
 
 ## Project facts
@@ -16,7 +16,7 @@ status of individual features.
 | Boot path | Limine 12.9.4, UEFI, Limine boot protocol base revision 3 | [`src/limine.zig`](../../src/limine.zig) |
 | Kernel base | `0xffffffff80000000` (higher half) | [`linker.ld`](../../linker.ld) |
 | Default build | `ReleaseSafe` with LLVM (`exe.use_llvm = true`) | [`build.zig`](../../build.zig) |
-| Current version string | `0.19.0-m19` | [`src/main.zig`](../../src/main.zig) |
+| Current version string | `0.20.0-m20` | [`src/main.zig`](../../src/main.zig) |
 | Primary test platform | QEMU with KVM when available, TCG as fallback | [`tools/run.sh`](../../tools/run.sh) |
 
 ## Design constraints
@@ -36,9 +36,11 @@ status of individual features.
   addition to host-side tests where applicable.
 - Default builds keep safety checks enabled (`ReleaseSafe`).
 - The scheduler is per-CPU: every online CPU has its own current task, idle
-  task, run state, and tick counter. Tasks are pinned to the CPU chosen at
-  creation. CPU 0 and every AP use a periodic LAPIC timer; the legacy PIT IRQ0
-  path remains a fallback when ACPI or LAPIC calibration is unavailable.
+  task, run state, and tick counter. Tasks start pinned to the CPU chosen at
+  creation. An idle CPU may steal a task only when the task opted in with
+  `migratable = true`; wakeups follow the task's current CPU. CPU 0 and every AP
+  use a periodic LAPIC timer; the legacy PIT IRQ0 path remains a fallback when
+  ACPI or LAPIC calibration is unavailable.
 
 ## Milestone status
 
@@ -66,7 +68,7 @@ status of individual features.
 | M17 | General `ET_EXEC` ELF64 validation, W^X/NX, `argc`/`argv`/`envp`, stack guard page, `spawn`/`wait`/`reap`, process table, generation handles, leak-free teardown | **IMPLEMENTED** |
 | M18 | Legacy PCI enumeration, legacy virtio-blk polling, sector block layer, read-only FAT16/FAT32, longest-prefix VFS, Limine-module tar initramfs, generated disk image | **IMPLEMENTED** (MSI-X and modern virtio are **PLANNED**) |
 | M19 | Legacy virtio-net polling, Ethernet/ARP/IPv4/ICMP/UDP, loopback, fixed UDP socket table, DNS client and deterministic test stub | **IMPLEMENTED** (TCP, DHCP, MSI-X, and socket syscalls are **PLANNED**) |
-| M20 | Shell, panic unwinding, cross-CPU NMI watchdog, migration, failure injection, stress | **PLANNED** |
+| M20 | Serial shell, panic stack unwinding and per-CPU dump, lock-free cross-CPU NMI watchdog, opt-in ready-task migration, failure injection for PMM/VMM/heap, sustained mixed stress | **IMPLEMENTED** (NMI delivery, migration, and stress checks skip on a single CPU) |
 
 Detailed milestone behavior is documented in the subsystem pages:
 [memory](memory.md), [CPU and interrupts](cpu-interrupts.md),
@@ -88,11 +90,15 @@ _start -> kernel stack -> kmain
     +-- SMP init (Limine MP request)
     +-- LAPIC/x2APIC init, scheduler init, time init and timer calibration, TLB-shootdown hook
     +-- normal boot: start APs -> per-CPU scheduler idle -> TSC sync
-    +-- selftest / fault-test / fallback-boot variant
+    +-- normal boot: create the serial shell task on CPU 0
+    +-- selftest / fault-test / fallback-boot / panic-test variant
     |
     v
 normal boot: CPU 0 and AP LAPIC timers at 100 Hz -> per-CPU ticks
              (PIT IRQ0 remains the fallback timer path)
+diagnostics: panic -> frame-pointer walk + lock-free per-CPU dump -> UART
+             NMI -> IST2 stack -> atomic watchdog counter -> return
+             idle CPU -> steal one ready migratable task -> update task.cpu
 time: invariant TSC when available -> synchronized nanosecond clock
       (CPU 0 ticks remain the fallback clocksource)
 user task: private low-half PML4 + shared high half -> iretq to ring 3
@@ -119,7 +125,10 @@ shootdown after releasing the page-table lock.
 | --- | --- |
 | [`boot/limine.conf`](../../boot/limine.conf) | Limine menu and kernel path. |
 | [`linker.ld`](../../linker.ld) | Higher-half layout and page-aligned `PT_LOAD` segments. |
-| [`src/main.zig`](../../src/main.zig) | `_start`, `kmain`, panic, boot sequence, and M1c-M19 self-tests. |
+| [`src/main.zig`](../../src/main.zig) | `_start`, `kmain`, panic, boot sequence, and M1c-M20 self-tests. |
+| [`src/diagnostics.zig`](../../src/diagnostics.zig) | Panic frame-pointer stack walk and lock-free per-CPU dump written directly to COM1. |
+| [`src/shell.zig`](../../src/shell.zig) | Serial shell command dispatcher, scripted test driver, and interactive COM1 task. |
+| [`src/watchdog.zig`](../../src/watchdog.zig) | Lock-free NMI counters and LAPIC NMI delivery. |
 | [`src/limine.zig`](../../src/limine.zig) | Limine protocol structures and requests, including the RSDP and module requests. |
 | [`src/acpi.zig`](../../src/acpi.zig) | RSDP/XSDT/RSDT/MADT parsing, table validation, and ISA IRQ-to-GSI resolution. |
 | [`src/console.zig`](../../src/console.zig) | Framebuffer text console with serial mirroring. |
@@ -149,14 +158,14 @@ shootdown after releasing the page-table lock.
 | [`src/arch/x86_64/cpu.zig`](../../src/arch/x86_64/cpu.zig) | SSE/FPU enablement and GS-based per-CPU state. |
 | [`src/arch/x86_64/lapic.zig`](../../src/arch/x86_64/lapic.zig) | xAPIC/x2APIC detection, initialization, EOI, IPIs, and the periodic LAPIC timer. |
 | [`src/arch/x86_64/ioapic.zig`](../../src/arch/x86_64/ioapic.zig) | IOAPIC MMIO mapping, redirection entries, mask/unmask, and ISO-based ISA IRQ routing. |
-| [`src/arch/x86_64/gdt.zig`](../../src/arch/x86_64/gdt.zig) | GDT, per-CPU TSS, #DF IST stacks. |
-| [`src/arch/x86_64/idt.zig`](../../src/arch/x86_64/idt.zig) | IDT, exception dispatch, IRQ dispatch. |
+| [`src/arch/x86_64/gdt.zig`](../../src/arch/x86_64/gdt.zig) | GDT, per-CPU TSS, #DF and NMI IST stacks. |
+| [`src/arch/x86_64/idt.zig`](../../src/arch/x86_64/idt.zig) | IDT, exception dispatch, IRQ dispatch, NMI special case. |
 | [`src/arch/x86_64/interrupts.S`](../../src/arch/x86_64/interrupts.S) | Exception/IRQ/scheduler stubs and FPU save/restore. |
 | [`src/arch/x86_64/smp_entry.S`](../../src/arch/x86_64/smp_entry.S) | AP entry: private stack, kernel CR3, `ap_main`. |
 | [`src/arch/x86_64/pic.zig`](../../src/arch/x86_64/pic.zig) | 8259 PIC remap, mask, EOI. |
 | [`src/arch/x86_64/pit.zig`](../../src/arch/x86_64/pit.zig) | 8253/8254 PIT channel 0 and the channel-2 calibration reference. |
 | [`src/arch/x86_64/port.zig`](../../src/arch/x86_64/port.zig) | Port I/O helpers (byte, word, dword). |
-| [`src/arch/x86_64/serial.zig`](../../src/arch/x86_64/serial.zig) | COM1 serial driver. |
+| [`src/arch/x86_64/serial.zig`](../../src/arch/x86_64/serial.zig) | COM1 serial driver, including non-blocking input polling for the shell. |
 | [`src/arch/x86_64/qemu.zig`](../../src/arch/x86_64/qemu.zig) | `isa-debug-exit` helper. |
 | [`src/test_root.zig`](../../src/test_root.zig) | Host-side unit-test root. |
 | [`tools/run.sh`](../../tools/run.sh) | Build the ESP directory and launch QEMU. |
@@ -173,5 +182,6 @@ shootdown after releasing the page-table lock.
 - [Scheduling](scheduling.md)
 - [Synchronization](synchronization.md)
 - [SMP bring-up](smp.md)
+- [Diagnostics and robustness](diagnostics.md)
 - [Technical debt](../development/technical-debt.md)
 - [Roadmap](../development/roadmap.md)

@@ -14,12 +14,13 @@
 
 set -euo pipefail
 
-KERNEL="${1:?usage: run.sh <kernel.elf> [--test|--test-fault|--test-boot]}"
+KERNEL="${1:?usage: run.sh <kernel.elf> [--test|--test-fault|--test-boot|--test-panic]}"
 MODE=run
 case "${2:-}" in
   --test) MODE=smoke ;;
   --test-fault) MODE=fault ;;
   --test-boot) MODE=boot ;;
+  --test-panic) MODE=panic ;;
   "") ;;
   *) echo "run.sh: unknown mode: ${2:-}" >&2; exit 2 ;;
 esac
@@ -37,6 +38,22 @@ has_m15_cross_cpu() {
     grep -q "m15: cross-cpu skipped cpus=1" "$WORK/serial.log"
   else
     grep -q "m15: cross-cpu skew_ns=.* sleep_ns=.* tolerance_ns=" "$WORK/serial.log"
+  fi
+}
+
+has_m20_nmi() {
+  if [ "$SMP" -le 1 ]; then
+    grep -q "m20: nmi skipped cpus=1" "$WORK/serial.log"
+  else
+    grep -qE "m20: nmi target=[0-9]+ count=[0-9]+ total=[0-9]+ rip=0x[0-9a-f]+ ticks=[0-9]+->[0-9]+" "$WORK/serial.log"
+  fi
+}
+
+has_m20_migration() {
+  if [ "$SMP" -le 1 ]; then
+    grep -q "m20: migration skipped cpus=1" "$WORK/serial.log"
+  else
+    grep -qE "m20: migration workers=4 observed_cpus=[2-9] migrations=[1-9][0-9]* mask=0x[0-9a-f]+" "$WORK/serial.log"
   fi
 }
 
@@ -115,8 +132,8 @@ QEMU=(
 )
 
 if [ "$MODE" != "run" ]; then
-  TIMEOUT=90
-  if [ "$MODE" = "boot" ]; then TIMEOUT=20; fi
+  TIMEOUT=120
+  if [ "$MODE" = "boot" ] || [ "$MODE" = "panic" ]; then TIMEOUT=30; fi
   set +e
   timeout "$TIMEOUT" "${QEMU[@]}" -serial "file:$WORK/serial.log"
   status=$?
@@ -161,6 +178,20 @@ if [ "$MODE" != "run" ]; then
            grep -q "m19: icmp loopback reply=1" "$WORK/serial.log" &&
            grep -q "m19: udp loopback port=49160 bytes=21" "$WORK/serial.log" &&
            grep -q "m19: dns query name=example.com status=ok address=93.184.216.34" "$WORK/serial.log" &&
+           grep -q "M20 checks passed" "$WORK/serial.log" &&
+           grep -q "shell: help commands=8" "$WORK/serial.log" &&
+           grep -q "shell: mem total_pages=" "$WORK/serial.log" &&
+           grep -q "shell: cpus online=" "$WORK/serial.log" &&
+           grep -q "shell: time source=" "$WORK/serial.log" &&
+           grep -q "shell: pci devices=" "$WORK/serial.log" &&
+           grep -q "shell: mounts count=" "$WORK/serial.log" &&
+           grep -q "shell: net configured=1" "$WORK/serial.log" &&
+           grep -q "shell: ps tasks=" "$WORK/serial.log" &&
+           grep -q "shell: script done" "$WORK/serial.log" &&
+           grep -q "m20: failure injection pmm=ok vmm=ok heap=ok" "$WORK/serial.log" &&
+           has_m20_nmi &&
+           has_m20_migration &&
+           grep -qE "m20: stress workers=4 user=1 errors=0 tlb=[0-9]+ free_pages=[0-9]+->[0-9]+" "$WORK/serial.log" &&
            grep -q "m18: pci devices=" "$WORK/serial.log" &&
            grep -q "m18: pci virtio-blk bus=.* io=0x.* irq=" "$WORK/serial.log" &&
            grep -qE "m18: virtio-blk sectors=[0-9]+ queue=[0-9]+ io=0x[0-9a-f]+ ring_pages=[0-9]+" "$WORK/serial.log" &&
@@ -246,6 +277,27 @@ if [ "$MODE" != "run" ]; then
     fi
     echo "run.sh: fallback boot did not reach the PIT timer path" >&2
     exit 1
+  fi
+
+  if [ "$MODE" = "panic" ]; then
+    case $status in
+      35)
+        if grep -q "selftest: triggering panic diagnostics" "$WORK/serial.log" &&
+           grep -q "\\[panic\\] M20 panic test" "$WORK/serial.log" &&
+           grep -q "panic: current cpu=0" "$WORK/serial.log" &&
+           grep -q "panic: per-cpu dump" "$WORK/serial.log" &&
+           grep -qE "panic: cpu=0 lapic=[0-9]+ online=1 ticks=[0-9]+ task=[0-9]+ name=" "$WORK/serial.log" &&
+           grep -q "panic: stack" "$WORK/serial.log" &&
+           grep -qE "panic: frame=[0-9]+ rip=0x[0-9a-f]+" "$WORK/serial.log" &&
+           grep -qE "panic: frames=[1-9][0-9]*" "$WORK/serial.log"; then
+          exit 0
+        fi
+        echo "run.sh: panic test exited with 35 but the expected diagnostics are missing" >&2
+        exit 1
+        ;;
+      124) echo "run.sh: timed out waiting for kernel" >&2; exit 1 ;;
+      *) echo "run.sh: unexpected QEMU exit status $status for panic test" >&2; exit 1 ;;
+    esac
   fi
 
   # Fault test: the kernel must catch #PF, report CR2 and exit through

@@ -39,8 +39,11 @@ const vfs = @import("fs/vfs.zig");
 const storage = @import("storage.zig");
 const net = @import("net/net.zig");
 const network = @import("network.zig");
+const diagnostics = @import("diagnostics.zig");
+const shell = @import("shell.zig");
+const watchdog = @import("watchdog.zig");
 
-pub const version = "0.19.0-m19";
+pub const version = "0.20.0-m20";
 
 const timer_hz: u32 = time.tick_hz;
 const timer_test_ticks: u64 = 30;
@@ -83,6 +86,22 @@ const m19_udp_timeout_ns: u64 = 200_000_000;
 const m19_dns_timeout_ns: u64 = 3_000_000_000;
 const m19_udp_port: u16 = 49160;
 const m19_dns_name = "example.com";
+
+const m20_shell_stack_size = 16 * 1024;
+var m20_shell_stack: [m20_shell_stack_size]u8 align(16) = undefined;
+
+const m20_migration_workers = 4;
+var m20_migration_stacks: [m20_migration_workers][task_stack_size]u8 align(16) = undefined;
+var m20_migration_mask: u64 = 0;
+var m20_migration_done: u64 = 0;
+
+const m20_stress_workers = 4;
+const m20_stress_iterations = 40;
+const m20_stress_base: u64 = 0xffffffffc0000000;
+var m20_stress_stacks: [m20_stress_workers][task_stack_size]u8 align(16) = undefined;
+var m20_stress_done: u64 = 0;
+var m20_stress_errors: u64 = 0;
+var m20_stress_next_id: u64 = 0;
 var m17_elf_copy: [16 * 1024]u8 = undefined;
 var m17_bad_elf: [64]u8 = @splat(0);
 var m17_big_arg: [20_000]u8 = @splat('x');
@@ -164,16 +183,22 @@ var fpu_interleave_b: u64 = 0;
 pub const panic = std.debug.FullPanic(kernelPanic);
 
 fn kernelPanic(message: []const u8, return_address: ?usize) noreturn {
-    serial.init();
-    serial.write("\n[panic] ");
-    serial.write(message);
-    if (return_address) |address| {
-        serial.write(" (return address 0x");
-        serial.writeHex(address);
-        serial.write(")");
-    }
-    serial.write("\n");
+    diagnostics.dump(message, return_address);
     qemu.exit(qemu.EXIT_FAILURE);
+}
+
+/// Deliberate call chain for the panic-test image. `noinline` plus the
+/// build's `-fno-omit-frame-pointer` gives the unwinder several real frames.
+noinline fn panicChainThree() void {
+    panicChainTwo();
+}
+
+noinline fn panicChainTwo() void {
+    panicChainOne();
+}
+
+noinline fn panicChainOne() void {
+    @panic("M20 panic test");
 }
 
 fn workerA() callconv(.c) void {
@@ -497,6 +522,11 @@ export fn kmain() callconv(.c) noreturn {
         }
     }
 
+    if (build_options.test_panic) {
+        serial.write("selftest: triggering panic diagnostics\n");
+        panicChainThree();
+    }
+
     if (build_options.test_page_fault) {
         serial.write("selftest: triggering page fault\n");
         asm volatile (
@@ -676,6 +706,13 @@ export fn kmain() callconv(.c) noreturn {
         }
         serial.write("selftest: M19 checks passed\n");
 
+        serial.write("selftest: checking M20 robustness and observability\n");
+        if (!selftestM20()) {
+            serial.write("selftest: M20 checks failed\n");
+            qemu.exit(qemu.EXIT_FAILURE);
+        }
+        serial.write("selftest: M20 checks passed\n");
+
         serial.write("selftest: triggering int3\n");
         asm volatile ("int3");
         serial.write("selftest: returned from int3\n");
@@ -718,6 +755,15 @@ export fn kmain() callconv(.c) noreturn {
         pic.unmask(0);
         console.print("timer: source=pit, {d} Hz, IRQ0 unmasked\n", .{timer_hz});
     }
+    // Interactive shell task. The M20 selftest drives `shell.execute` directly
+    // instead of waiting for host input, so this task is only created on the
+    // normal boot path.
+    if (sched.create("shell", shell.taskEntry, &m20_shell_stack) == null) {
+        console.write("shell: task creation failed\n");
+    } else {
+        console.write("shell: COM1 task ready\n");
+    }
+
     console.write("scheduler: boot task exiting to idle (interrupts enabled there)\n");
     sched.exit();
 }
@@ -2543,6 +2589,324 @@ fn selftestM19() bool {
     }
 
     return true;
+}
+
+/// M20: robustness, SMP maturity, and observability. The shell script runs
+/// first so it can inspect the state left by M18/M19, then the failure,
+/// watchdog, migration, and stress checks run.
+fn selftestM20() bool {
+    console.write("m20: shell script begin\n");
+    shell.runScript("help\nmem\ncpus\ntime\npci\nmounts\nnet\nps\n");
+    console.write("m20: shell script end\n");
+
+    if (!selftestM20FailureInjection()) return false;
+    if (!selftestM20Nmi()) return false;
+    if (!selftestM20Migration()) return false;
+    if (!selftestM20Stress()) return false;
+    return true;
+}
+
+/// Verify that a simulated PMM exhaustion, a VMM mapping failure, and a heap
+/// growth failure return errors instead of panicking, and that a failed
+/// allocation or mapping does not consume a page.
+fn selftestM20FailureInjection() bool {
+    // PMM exhaustion: the injected failure must leave the free count unchanged,
+    // and the very next allocation must succeed.
+    const pmm_before = pmm.stats();
+    pmm.failNextAlloc();
+    if (pmm.allocPage() != null) return false;
+    if (pmm.stats().free_pages != pmm_before.free_pages) return false;
+    const recovered = pmm.allocPage() orelse return false;
+    if (!pmm.freePage(recovered)) return false;
+    if (pmm.stats().free_pages != pmm_before.free_pages) return false;
+
+    // VMM mapping failure: the failed map must not allocate an intermediate
+    // page table. The successful retry may allocate tables, so the leak check
+    // is scoped to the failed attempt.
+    const phys = pmm.allocPage() orelse return false;
+    const virt: u64 = 0xffffffffd0000000;
+    const map_before = pmm.stats();
+    vmm.failNextMap();
+    if (vmm.mapPage(virt, phys, vmm.kernel_rw)) {
+        _ = pmm.freePage(phys);
+        return false;
+    }
+    if (pmm.stats().free_pages != map_before.free_pages) {
+        _ = pmm.freePage(phys);
+        return false;
+    }
+    if (!vmm.mapPage(virt, phys, vmm.kernel_rw)) {
+        _ = pmm.freePage(phys);
+        return false;
+    }
+    if (!vmm.unmapPage(virt) or !pmm.freePage(phys)) return false;
+
+    // Heap growth failure: the failed growth must not reserve or map anything,
+    // and the following growth must succeed.
+    const heap_before = heap.stats();
+    heap.failNextGrow();
+    if (heap.growForTest(4096)) return false;
+    if (heap.stats().mapped_bytes != heap_before.mapped_bytes) return false;
+    if (!heap.growForTest(4096)) return false;
+    const heap_after = heap.stats();
+    if (heap_after.mapped_bytes <= heap_before.mapped_bytes) return false;
+
+    console.print("m20: failure injection pmm=ok vmm=ok heap=ok free_pages={d} heap_mapped={d}->{d}\n", .{
+        pmm_before.free_pages, heap_before.mapped_bytes, heap_after.mapped_bytes,
+    });
+    return true;
+}
+
+/// Send an NMI to a different CPU, observe it in the handler, and verify that
+/// the target keeps ticking afterwards. The handler itself only uses atomics.
+fn selftestM20Nmi() bool {
+    if (smp.getStats().aps == 0) {
+        console.write("m20: nmi skipped cpus=1\n");
+        return true;
+    }
+
+    const me = cpu.currentIndex();
+    var target: u32 = 0;
+    while (target < cpu.max_cpus) : (target += 1) {
+        if (target != me and sched.panicCpuOnline(target)) break;
+    }
+    if (target >= cpu.max_cpus) return false;
+
+    const before = watchdog.countOn(target);
+    if (!watchdog.sendTo(cpu.per_cpu[target].lapic_id)) return false;
+
+    const deadline = time.nowNs() + 500_000_000;
+    while (watchdog.countOn(target) == before) {
+        if (time.nowNs() >= deadline) {
+            console.write("m20: nmi timeout\n");
+            return false;
+        }
+        asm volatile ("pause" ::: .{ .memory = true });
+    }
+
+    const ticks_before = sched.ticksOn(target);
+    const tick_deadline = time.nowNs() + 200_000_000;
+    while (sched.ticksOn(target) == ticks_before) {
+        if (time.nowNs() >= tick_deadline) {
+            console.write("m20: nmi target stalled\n");
+            return false;
+        }
+        asm volatile ("pause" ::: .{ .memory = true });
+    }
+
+    console.print("m20: nmi target={d} count={d} total={d} rip=0x{x} ticks={d}->{d}\n", .{
+        target,
+        watchdog.countOn(target),
+        watchdog.totalCount(),
+        watchdog.lastRipOn(target),
+        ticks_before,
+        sched.ticksOn(target),
+    });
+    return true;
+}
+
+fn m20MigrationWorker() callconv(.c) void {
+    _ = @atomicRmw(u64, &m20_migration_mask, .Or, @as(u64, 1) << @intCast(cpu.currentIndex()), .monotonic);
+    // Blocking once forces a wakeup after the task may have been stolen, so the
+    // test also proves that the wakeup follows the task to its new CPU.
+    sched.sleepMs(2);
+    _ = @atomicRmw(u64, &m20_migration_mask, .Or, @as(u64, 1) << @intCast(cpu.currentIndex()), .monotonic);
+    _ = @atomicRmw(u64, &m20_migration_done, .Add, 1, .monotonic);
+    sched.exit();
+}
+
+/// Create migratable tasks on CPU 0 while other CPUs are idle and check that an
+/// idle CPU steals at least one of them. The boot task stays busy without
+/// yielding, so the new tasks remain ready long enough for a timer tick on an
+/// idle CPU to pick them up.
+fn selftestM20Migration() bool {
+    if (sched.onlineCount() <= 1) {
+        console.write("m20: migration skipped cpus=1\n");
+        return true;
+    }
+
+    m20_migration_mask = 0;
+    m20_migration_done = 0;
+    const before = sched.migrationCount();
+
+    var tasks: [m20_migration_workers]?*sched.Task = @splat(null);
+    var index: usize = 0;
+    while (index < m20_migration_workers) : (index += 1) {
+        tasks[index] = sched.createEx("m20-migrate", m20MigrationWorker, &m20_migration_stacks[index], .{
+            .cpu = 0,
+            .joinable = true,
+            .migratable = true,
+        }) orelse return false;
+    }
+
+    // Keep the new tasks ready on CPU 0 while the idle CPUs tick. Interrupts
+    // are disabled on this CPU so it cannot preempt the loop and consume the
+    // tasks itself; the other CPUs still receive their timer interrupts.
+    const flags = sync.irqSave();
+    asm volatile ("cli" ::: .{ .memory = true });
+    const spin_until = time.nowNs() + 250_000_000;
+    while (time.nowNs() < spin_until) {
+        asm volatile ("pause" ::: .{ .memory = true });
+    }
+    sync.irqRestore(flags);
+
+    const deadline = time.nowNs() + 3_000_000_000;
+    while (@atomicLoad(u64, &m20_migration_done, .acquire) < m20_migration_workers) {
+        if (time.nowNs() >= deadline) {
+            console.write("m20: migration timeout\n");
+            return false;
+        }
+        sched.sleepMs(1);
+    }
+
+    for (tasks) |maybe| {
+        if (maybe) |task| _ = sched.join(task, 100);
+    }
+
+    const mask = @atomicLoad(u64, &m20_migration_mask, .acquire);
+    const migrations = sched.migrationCount() - before;
+    console.print("m20: migration workers={d} observed_cpus={d} migrations={d} mask=0x{x}\n", .{
+        m20_migration_workers,
+        @popCount(mask),
+        migrations,
+        mask,
+    });
+    return @popCount(mask) > 1 and migrations > 0;
+}
+
+fn m20StressWorker() callconv(.c) void {
+    const id = @atomicRmw(u64, &m20_stress_next_id, .Add, 1, .monotonic);
+    var errors: u64 = 0;
+    var iteration: usize = 0;
+
+    while (iteration < m20_stress_iterations) : (iteration += 1) {
+        const size = 32 + (iteration % 128);
+        if (heap.allocator.alloc(u8, size)) |buffer| {
+            @memset(buffer, @truncate(iteration));
+            heap.allocator.free(buffer);
+        } else |_| {
+            errors += 1;
+        }
+
+        const virt = m20_stress_base + id * 0x20_0000;
+        if (pmm.allocPage()) |phys| {
+            if (vmm.mapPage(virt, phys, vmm.kernel_rw)) {
+                const cell: *volatile u64 = @ptrFromInt(virt);
+                cell.* = iteration;
+                if (!vmm.unmapPage(virt)) errors += 1;
+            } else {
+                errors += 1;
+            }
+            if (!pmm.freePage(phys)) errors += 1;
+        } else {
+            errors += 1;
+        }
+
+        _ = time.nowNs();
+        if (iteration % 8 == 0) sched.sleepMs(1);
+    }
+
+    _ = @atomicRmw(u64, &m20_stress_errors, .Add, errors, .monotonic);
+    _ = @atomicRmw(u64, &m20_stress_done, .Add, 1, .monotonic);
+    sched.exit();
+}
+
+/// Long-running combination of heap allocation, page map/unmap with TLB
+/// shootdowns, timer reads, sleeping, and concurrent user processes.
+fn selftestM20Stress() bool {
+    const volume = storage.fatVolume() orelse return false;
+    const init_entry = (fat.find(volume, "INIT.ELF") catch null) orelse return false;
+    const init_size: usize = @intCast(init_entry.size);
+    if (init_size == 0) return false;
+    const init_bytes = heap.alloc(init_size, 16) orelse return false;
+    defer heap.free(init_bytes, init_size);
+    if (fat.readAll(volume, init_entry, init_bytes[0..init_size]) == null) return false;
+
+    // Warm the heap once so the workers reuse a free block instead of growing
+    // it during the measurement.
+    const warm = heap.alloc(256, 8) orelse return false;
+    heap.free(warm, 256);
+
+    // Pre-map each worker's page once so the intermediate page tables exist
+    // before the measurement. Unmapping does not free tables, so the measured
+    // loop only allocates and frees leaf pages and must return to baseline.
+    var warm_index: usize = 0;
+    while (warm_index < m20_stress_workers) : (warm_index += 1) {
+        const warm_virt = m20_stress_base + @as(u64, @intCast(warm_index)) * 0x20_0000;
+        const warm_phys = pmm.allocPage() orelse return false;
+        if (!vmm.mapPage(warm_virt, warm_phys, vmm.kernel_rw)) {
+            _ = pmm.freePage(warm_phys);
+            return false;
+        }
+        if (!vmm.unmapPage(warm_virt)) {
+            _ = pmm.freePage(warm_phys);
+            return false;
+        }
+        if (!pmm.freePage(warm_phys)) return false;
+    }
+
+    const free_before = pmm.stats().free_pages;
+    const tlb_before = sched.tlbShootdownCount();
+    m20_stress_done = 0;
+    m20_stress_errors = 0;
+    m20_stress_next_id = 0;
+
+    const online = sched.onlineCount();
+    var tasks: [m20_stress_workers]?*sched.Task = @splat(null);
+    var index: usize = 0;
+    while (index < m20_stress_workers) : (index += 1) {
+        const target = @as(u32, @intCast(index % online));
+        tasks[index] = sched.createEx("m20-stress", m20StressWorker, &m20_stress_stacks[index], .{
+            .cpu = target,
+            .joinable = true,
+            .migratable = false,
+        }) orelse return false;
+    }
+
+    var user_ok = true;
+    var spawned: usize = 0;
+    while (spawned < 2) : (spawned += 1) {
+        const handle = process.spawn(init_bytes[0..init_size], .{
+            .name = "m20-stress-user",
+            .argv = &m18_init_argv,
+            .envp = &m18_init_env,
+        }) catch {
+            user_ok = false;
+            break;
+        };
+        const result = process.wait(handle, m18_wait_timeout_ms);
+        const reaped = process.reap(handle);
+        if (result.outcome != .exited or result.status != 42 or reaped.outcome != .reaped) {
+            user_ok = false;
+        }
+    }
+
+    const deadline = time.nowNs() + 8_000_000_000;
+    while (@atomicLoad(u64, &m20_stress_done, .acquire) < m20_stress_workers) {
+        if (time.nowNs() >= deadline) {
+            console.write("m20: stress timeout\n");
+            return false;
+        }
+        sched.sleepMs(1);
+    }
+
+    for (tasks) |maybe| {
+        if (maybe) |task| _ = sched.join(task, 100);
+    }
+
+    const errors = @atomicLoad(u64, &m20_stress_errors, .acquire);
+    const tlb = sched.tlbShootdownCount() - tlb_before;
+    const free_after = pmm.stats().free_pages;
+    console.print("m20: stress workers={d} user={d} errors={d} tlb={d} free_pages={d}->{d}\n", .{
+        m20_stress_workers,
+        @intFromBool(user_ok),
+        errors,
+        tlb,
+        free_before,
+        free_after,
+    });
+
+    return user_ok and errors == 0 and tlb > 0 and free_after == free_before;
 }
 
 /// Verify that an unmap after the APs are running triggers a TLB shootdown that

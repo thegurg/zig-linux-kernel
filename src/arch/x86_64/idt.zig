@@ -14,6 +14,7 @@ const gdt = @import("gdt.zig");
 const pic = @import("pic.zig");
 const lapic = @import("lapic.zig");
 const qemu = @import("qemu.zig");
+const watchdog = @import("../../watchdog.zig");
 
 const gate_count = 256;
 
@@ -80,7 +81,13 @@ const names = [32][]const u8{
 
 pub fn init() void {
     inline for (0..32) |vector| {
-        const ist: u8 = if (vector == 8) 1 else 0;
+        // #DF uses IST1; NMI uses IST2 so a watchdog interrupt can still run
+        // when the current stack is corrupt or exhausted.
+        const ist: u8 = switch (vector) {
+            2 => 2,
+            8 => 1,
+            else => 0,
+        };
         setGate(vector, isr_stub_table[vector], ist);
     }
     inline for (0..16) |irq| {
@@ -163,6 +170,14 @@ export fn isr_dispatch(frame: *Frame, saved_rsp: u64) callconv(.c) u64 {
         return saved_rsp;
     }
     if (vector == syscall.vector) return syscall.dispatch(saved_rsp);
+
+    // NMI is non-maskable and may arrive while a lock is held. The handler only
+    // touches atomics and returns on the IST2 stack; it must never allocate,
+    // block, or take a normal lock.
+    if (vector == 2) {
+        watchdog.nmiInterrupt(frame.rip);
+        return saved_rsp;
+    }
 
     if (vector >= 32 and vector < 48) {
         const irq = vector - 32;

@@ -39,6 +39,8 @@ const x2apic_timer_divide: u32 = 0x83e;
 const spurious_vector: u8 = 0xff;
 const icr_delivery_pending: u32 = 1 << 12;
 const icr_shorthand_all_but_self: u32 = 3 << 18;
+const icr_delivery_nmi: u32 = 4 << 8;
+const icr_level_assert: u32 = 1 << 14;
 
 const timer_one_shot: u32 = 0;
 const timer_periodic: u32 = 1 << 17;
@@ -142,6 +144,23 @@ pub fn sendIpiAllButSelf(vector: u8) void {
 
     write(apic_icr_high, 0);
     write(apic_icr_low, @as(u32, vector) | icr_shorthand_all_but_self);
+    waitForDelivery();
+}
+
+/// Send a non-maskable interrupt to one logical processor. NMI delivery ignores
+/// the vector field and is not affected by the target's IF flag.
+pub fn sendNmi(destination: u32) void {
+    if (!initialized) return;
+    if (x2apic) {
+        cpu.writeMsr(
+            x2apic_icr,
+            (@as(u64, destination) << 32) | icr_level_assert | icr_delivery_nmi,
+        );
+        return;
+    }
+
+    write(apic_icr_high, (destination & 0xff) << 24);
+    write(apic_icr_low, icr_level_assert | icr_delivery_nmi);
     waitForDelivery();
 }
 

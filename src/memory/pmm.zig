@@ -37,6 +37,11 @@ var initialized = false;
 /// IRQ-safe spinlock is enough for the current allocator.
 var lock: sync.IrqSpinLock = .{};
 
+/// Test-only failure injection. When set, the next allocation is rejected as if
+/// physical memory were exhausted, then the flag clears so the test can prove
+/// that the allocator recovers. This never changes the bitmaps.
+var fail_next_alloc: bool = false;
+
 pub const InitError = error{
     NoMemoryMap,
     NoUsableMemory,
@@ -89,7 +94,22 @@ pub fn allocPage() ?u64 {
 
     const guard = lock.acquire();
     defer guard.release();
+    if (consumeInjectedFailureLocked()) return null;
     return allocPageLocked();
+}
+
+/// Make the next `allocPage` or `allocContiguous` return null. Used by the M20
+/// failure-injection test; not part of the normal allocation path.
+pub fn failNextAlloc() void {
+    const guard = lock.acquire();
+    defer guard.release();
+    fail_next_alloc = true;
+}
+
+fn consumeInjectedFailureLocked() bool {
+    if (!fail_next_alloc) return false;
+    fail_next_alloc = false;
+    return true;
 }
 
 /// Allocate `count` physically contiguous pages. Used by DMA-capable devices
@@ -99,6 +119,7 @@ pub fn allocContiguous(count: usize) ?u64 {
 
     const guard = lock.acquire();
     defer guard.release();
+    if (consumeInjectedFailureLocked()) return null;
 
     var run: usize = 0;
     var start: usize = 0;

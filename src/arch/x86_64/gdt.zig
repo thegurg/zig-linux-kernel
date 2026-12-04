@@ -15,11 +15,13 @@ const std = @import("std");
 pub const max_cpus = 8;
 pub const kernel_stack_size = 64 * 1024;
 const double_fault_stack_size = 8 * 1024;
+const nmi_stack_size = 8 * 1024;
 
 /// Stack used by `_start` before `kmain` runs. Exported so the entry stub can
 /// reference the symbol from inline assembly.
 pub export var kernel_stack: [kernel_stack_size]u8 align(16) = undefined;
 var double_fault_stacks: [max_cpus][double_fault_stack_size]u8 align(16) = undefined;
+var nmi_stacks: [max_cpus][nmi_stack_size]u8 align(16) = undefined;
 
 pub const kernel_code_selector: u16 = 0x08;
 pub const kernel_data_selector: u16 = 0x10;
@@ -33,6 +35,7 @@ pub const first_tss_selector: u16 = 0x28;
 const tss_size = 104;
 const tss_rsp0_offset = 0x04;
 const tss_ist1_offset = 0x24;
+const tss_ist2_offset = 0x2c;
 const tss_iomap_offset = 0x66;
 
 const gdt_entry_count = 5 + 2 * max_cpus;
@@ -59,6 +62,10 @@ fn doubleFaultStackTop(cpu: usize) u64 {
     return @intFromPtr(&double_fault_stacks[cpu]) + double_fault_stack_size;
 }
 
+fn nmiStackTop(cpu: usize) u64 {
+    return @intFromPtr(&nmi_stacks[cpu]) + nmi_stack_size;
+}
+
 pub fn tssSelector(cpu: usize) u16 {
     return first_tss_selector + @as(u16, @intCast(cpu * 0x10));
 }
@@ -67,6 +74,7 @@ pub fn init() void {
     inline for (0..max_cpus) |cpu| {
         tssWrite64(cpu, tss_rsp0_offset, kernelStackTop());
         tssWrite64(cpu, tss_ist1_offset, doubleFaultStackTop(cpu)); // IST1 for #DF
+        tssWrite64(cpu, tss_ist2_offset, nmiStackTop(cpu)); // IST2 for NMI
         tssWrite16(cpu, tss_iomap_offset, 0xffff); // no I/O permission bitmap
 
         const base = @intFromPtr(&tss[cpu]);

@@ -26,7 +26,8 @@ A from-scratch x86_64 kernel written in Zig, booted by [Limine](https://github.c
 - **M17 complete:** a validated general `ET_EXEC` ELF64 loader, W^X mappings (RX code, RO+NX data, RW+NX stacks), EFER.NXE on every CPU, a SysV `argc`/`argv`/`envp` initial stack, an unmapped user stack guard page, and a process table with `spawn`/`wait`/`reap`, exit-status storage, and generation-tagged handles.
 - **M18 complete:** legacy PCI enumeration, a legacy virtio-blk split-queue polling driver with sector reads and writes, a validated block interface, read-only FAT16/FAT32 with VFAT long names, a longest-prefix VFS, a Limine-module ustar initramfs, and generated FAT/tar test fixtures. `INIT.ELF` is loaded from FAT and run through the process model. MSI-X and modern virtio remain planned.
 - **M19 complete:** a legacy virtio-net split-queue polling driver, Ethernet II, ARP resolution, IPv4 with checksums, ICMP echo, UDP, loopback, a fixed UDP socket table, and a DNS client. The smoke test resolves the QEMU gateway, pings it, exchanges UDP over loopback, and queries a deterministic host-side DNS stub through QEMU user networking. TCP, DHCP, MSI-X, and socket syscalls remain planned.
-- **Next:** M20 (planned). See the [roadmap](docs/development/roadmap.md).
+- **M20 complete:** a serial shell (`help`, `ps`, `mem`, `cpus`, `time`, `pci`, `mounts`, `net`), panic diagnostics with a frame-pointer stack walk and per-CPU dump, a lock-free NMI watchdog delivered through the LAPIC, idle-CPU migration of opt-in ready tasks, test-only failure injection for PMM exhaustion, VMM map failure, and heap growth failure, and a sustained mixed stress test. NMI delivery, migration, and stress checks are skipped cleanly on a single CPU.
+- **Next:** M21 (planned). See the [roadmap](docs/development/roadmap.md).
 
 ## Requirements
 - Zig 0.17.0 (pinned in `.zig-version`)
@@ -45,7 +46,7 @@ zig build test   # host tests + QEMU smoke and fault tests
 Build options:
 - `-Doptimize={debug,safe,fast,small}` (default: `safe`/`ReleaseSafe`)
 
-`zig build test` builds three headless images and checks them with
+`zig build test` builds four headless images and checks them with
 `isa-debug-exit`:
 - the selftest checks PMM allocation/free/reuse, page-table translation and
   map/unmap, heap allocation/alignment/coalescing, waits for 30 PIT ticks while
@@ -89,12 +90,20 @@ Build options:
   run `INIT.ELF` from the filesystem with exit status 42; the M19 checks then
   bring up the legacy virtio-net device, resolve the QEMU gateway with ARP,
   receive an ICMP echo reply, verify ICMP and UDP over loopback, and parse a
-  DNS answer from a deterministic host stub; it then triggers `int3` and must
+  DNS answer from a deterministic host stub; the M20 checks then drive a fixed
+  shell script, simulate PMM exhaustion, a VMM map failure, and a heap growth
+  failure without panicking or leaking, deliver an NMI to another CPU and verify
+  it keeps ticking, steal migratable tasks onto idle CPUs without losing
+  wakeups, and run a sustained mix of heap allocation, map/unmap TLB shootdowns,
+  timers, sleeps, and user processes; it then triggers `int3` and must
   return from the handler (QEMU status 33);
 - the fault test dereferences NULL and must report `#PF` with `CR2` before
   exiting through the failure path (QEMU status 35);
 - the fallback image boots with `force_pit` and must log the PIT timer path and
-  the idle transition before the harness accepts its expected idle timeout.
+  the idle transition before the harness accepts its expected idle timeout;
+- the panic image walks a deliberate call chain into `@panic` and must print a
+  multi-frame stack walk and a per-CPU dump before exiting through the failure
+  path (QEMU status 35).
 
 ## Layout
 ```
@@ -111,7 +120,10 @@ src/
   console.zig      framebuffer text console + serial mirroring
   font.zig         8x16 bitmap font
   limine.zig       Limine protocol bindings
-  main.zig         _start, kmain, panic, boot sequence, M1c-M19 smoke tests
+  main.zig         _start, kmain, panic, boot sequence, M1c-M20 smoke tests
+  diagnostics.zig  panic frame-pointer stack walk and per-CPU dump
+  shell.zig        serial shell commands and scripted command dispatcher
+  watchdog.zig     lock-free NMI watchdog counters and LAPIC NMI delivery
   memory/pmm.zig   bitmap physical page allocator from the Limine memory map
   memory/vmm.zig   4-level page tables, per-task address spaces, user copies, TLB shootdown
   memory/heap.zig  locked lazily mapped first-fit kernel heap + std.mem.Allocator
@@ -169,6 +181,7 @@ and workflow:
 - [SMP bring-up](docs/architecture/smp.md)
 - [Storage, filesystems, and initramfs](docs/architecture/storage.md)
 - [Networking](docs/architecture/network.md)
+- [Diagnostics and robustness](docs/architecture/diagnostics.md)
 - [Building](docs/development/building.md)
 - [Testing](docs/development/testing.md)
 - [Technical debt and known issues](docs/development/technical-debt.md)

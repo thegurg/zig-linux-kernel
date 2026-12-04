@@ -87,6 +87,18 @@ pub fn count() usize {
     return mount_count;
 }
 
+pub const MountInfo = struct {
+    prefix: []const u8,
+};
+
+/// Read-only view of a mount entry for diagnostics. The prefix slice points at
+/// the mount table and remains valid while the mount exists.
+pub fn mountAt(index: usize) ?MountInfo {
+    if (index >= mount_count) return null;
+    const mount_entry = &mounts[index];
+    return .{ .prefix = mount_entry.prefix[0..mount_entry.prefix_len] };
+}
+
 pub fn open(path: []const u8) ?File {
     const resolved = resolve(path) orelse return null;
     return resolved.file;

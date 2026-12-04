@@ -97,6 +97,11 @@ var address_spaces_destroyed: u64 = 0;
 /// not taken during `init`, because the tables are still private to the BSP.
 var table_lock: sync.IrqSpinLock = .{};
 
+/// Test-only failure injection for the mapping path. The next `mapPage*` call
+/// returns false before allocating any intermediate table, so a test can verify
+/// that callers propagate the error and that no page is leaked.
+var fail_next_map: bool = false;
+
 /// Called after a mapping is removed so the scheduler can invalidate remote
 /// TLBs. The hook is invoked after `table_lock` is released, so a remote CPU
 /// spinning on the VMM lock can still take the shootdown IPI.
@@ -296,6 +301,10 @@ fn mapPageInLocked(root: u64, virt: u64, phys: u64, flags: u64) bool {
     if (virt % page_size != 0 or phys % page_size != 0) return false;
     if ((phys & ~address_mask) != 0) return false;
     if ((flags & user) != 0 and virt >= user_max_address) return false;
+    if (fail_next_map) {
+        fail_next_map = false;
+        return false;
+    }
 
     const extra = flags & user;
     const pml4 = tableAt(root);
@@ -331,6 +340,14 @@ pub fn mapUserPageFlags(root: u64, virt: u64, phys: u64, flags: u64) bool {
 
 pub fn mapPage(virt: u64, phys: u64, flags: u64) bool {
     return mapPageIn(pml4_phys, virt, phys, flags);
+}
+
+/// Make the next `mapPage*` call fail before touching any page table. Used by
+/// the M20 failure-injection test.
+pub fn failNextMap() void {
+    const guard = table_lock.acquire();
+    defer guard.release();
+    fail_next_map = true;
 }
 
 pub fn unmapPage(virt: u64) bool {

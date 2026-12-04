@@ -15,7 +15,7 @@ pub fn build(b: *std.Build) void {
     });
 
     // Normal kernel image: stays alive after boot so it can be explored in QEMU.
-    const kernel = makeKernel(b, target, optimize, "zig-kernel", false, false, false);
+    const kernel = makeKernel(b, target, optimize, "zig-kernel", false, false, false, false);
     b.installArtifact(kernel);
 
     // Smoke-test image: exercises the PMM, page tables, heap, PIT/IRQ0,
@@ -26,7 +26,7 @@ pub fn build(b: *std.Build) void {
     // ELF/process lifecycle, and the M18 PCI/virtio-blk/FAT/VFS/initramfs path,
     // then reports success to QEMU's isa-debug-exit so CI (and
     // `zig build test`) can assert the exit code.
-    const selftest_kernel = makeKernel(b, target, optimize, "zig-kernel-selftest", true, false, false);
+    const selftest_kernel = makeKernel(b, target, optimize, "zig-kernel-selftest", true, false, false, false);
     const smoke = b.addSystemCommand(&.{ "bash", "tools/run.sh" });
     smoke.addArtifactArg(selftest_kernel);
     smoke.addArg("--test");
@@ -34,7 +34,7 @@ pub fn build(b: *std.Build) void {
 
     // Fault-test image: deliberately dereferences a null pointer to verify the
     // #PF gate, the CR2 report and the fatal-exception exit path.
-    const fault_kernel = makeKernel(b, target, optimize, "zig-kernel-fault-test", false, true, false);
+    const fault_kernel = makeKernel(b, target, optimize, "zig-kernel-fault-test", false, true, false, false);
     const fault_smoke = b.addSystemCommand(&.{ "bash", "tools/run.sh" });
     fault_smoke.addArtifactArg(fault_kernel);
     fault_smoke.addArg("--test-fault");
@@ -42,11 +42,19 @@ pub fn build(b: *std.Build) void {
 
     // Fallback image: force the legacy PIT IRQ0 path so the boot fallback is
     // exercised by the test suite rather than only by code inspection.
-    const fallback_kernel = makeKernel(b, target, optimize, "zig-kernel-fallback", false, false, true);
+    const fallback_kernel = makeKernel(b, target, optimize, "zig-kernel-fallback", false, false, true, false);
     const fallback_test = b.addSystemCommand(&.{ "bash", "tools/run.sh" });
     fallback_test.addArtifactArg(fallback_kernel);
     fallback_test.addArg("--test-boot");
     fallback_test.has_side_effects = true;
+
+    // Panic-test image: walks a deliberate call chain and verifies the stack
+    // unwind and per-CPU dump on the panic path.
+    const panic_kernel = makeKernel(b, target, optimize, "zig-kernel-panic-test", false, false, false, true);
+    const panic_test = b.addSystemCommand(&.{ "bash", "tools/run.sh" });
+    panic_test.addArtifactArg(panic_kernel);
+    panic_test.addArg("--test-panic");
+    panic_test.has_side_effects = true;
 
     // Host-side unit tests for pure logic (no arch/IO dependencies).
     const test_mod = b.createModule(.{
@@ -61,6 +69,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&smoke.step);
     test_step.dependOn(&fault_smoke.step);
     test_step.dependOn(&fallback_test.step);
+    test_step.dependOn(&panic_test.step);
 
     const run_cmd = b.addSystemCommand(&.{ "bash", "tools/run.sh" });
     run_cmd.addArtifactArg(kernel);
@@ -77,11 +86,13 @@ fn makeKernel(
     exit_after_boot: bool,
     test_page_fault: bool,
     force_pit: bool,
+    test_panic: bool,
 ) *std.Build.Step.Compile {
     const opts = b.addOptions();
     opts.addOption(bool, "exit_after_boot", exit_after_boot);
     opts.addOption(bool, "test_page_fault", test_page_fault);
     opts.addOption(bool, "force_pit", force_pit);
+    opts.addOption(bool, "test_panic", test_panic);
 
     const mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),

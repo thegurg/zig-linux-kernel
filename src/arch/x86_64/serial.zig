@@ -23,6 +23,17 @@ fn transmitEmpty() bool {
     return (port.inb(com1 + 5) & 0x20) != 0;
 }
 
+fn receiveReady() bool {
+    return (port.inb(com1 + 5) & 0x01) != 0;
+}
+
+/// Non-blocking COM1 read for the serial shell. Returns null when no byte is
+/// waiting. Reading the data register clears the ready condition.
+pub fn tryReadByte() ?u8 {
+    if (!receiveReady()) return null;
+    return port.inb(com1);
+}
+
 pub fn writeByte(byte: u8) void {
     var spin: usize = 0;
     while (!transmitEmpty()) : (spin += 1) {

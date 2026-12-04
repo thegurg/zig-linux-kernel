@@ -55,6 +55,10 @@ var heap_mapped_bytes: usize = 0;
 var initialized = false;
 var heap_lock: sync.IrqSpinLock = .{};
 
+/// Test-only failure injection for the growth path. The next `growLocked` call
+/// returns false before reserving virtual space or allocating a page.
+var fail_next_grow: bool = false;
+
 pub const Stats = struct {
     reserved_bytes: usize,
     mapped_bytes: usize,
@@ -127,6 +131,23 @@ pub fn stats() Stats {
         .free_bytes = free_bytes,
         .allocated_bytes = heap_mapped_bytes - free_bytes,
     };
+}
+
+/// Make the next heap growth fail without reserving address space. Used by the
+/// M20 failure-injection test.
+pub fn failNextGrow() void {
+    const guard = heap_lock.acquire();
+    defer guard.release();
+    fail_next_grow = true;
+}
+
+/// Exercise `growLocked` directly so a test can observe a failed and a
+/// successful growth without depending on the current free-list contents. The
+/// grown region is added to the free list, exactly like a normal growth.
+pub fn growForTest(bytes: usize) bool {
+    const guard = heap_lock.acquire();
+    defer guard.release();
+    return growLocked(bytes);
 }
 
 /// The standard allocator interface, for code that wants `std.mem.Allocator`.
@@ -208,6 +229,10 @@ fn allocateFrom(
 
 fn growLocked(needed: usize) bool {
     if (!initialized) return false;
+    if (fail_next_grow) {
+        fail_next_grow = false;
+        return false;
+    }
 
     const wanted = @max(needed, initial_grow_bytes);
     const bytes = alignUp(wanted, page_size) orelse return false;

@@ -91,6 +91,10 @@ pub const Task = struct {
     index: usize,
     cpu: u32,
     is_idle: bool,
+    /// True when an idle CPU may steal this ready task. Tasks created through
+    /// the default constructors stay pinned for compatibility with the earlier
+    /// milestones; M20 load balancing opts in explicitly.
+    migratable: bool,
 };
 
 const WaitTimeoutRequest = struct {
@@ -454,6 +458,7 @@ var tlb_ack_seq: [max_cpus][max_cpus]u64 = @splat(@splat(0));
 var tlb_next_seq: u64 = 0;
 var tlb_requests: u64 = 0;
 var reschedule_count: u64 = 0;
+var migrations: u64 = 0;
 
 extern fn sched_resume(rsp: u64) callconv(.c) noreturn;
 
@@ -480,6 +485,8 @@ pub fn init() void {
     tlb_ack_seq = @splat(@splat(0));
     tlb_next_seq = 0;
     tlb_requests = 0;
+    reschedule_count = 0;
+    migrations = 0;
 
     tasks[0] = .{
         .name = "boot",
@@ -502,6 +509,7 @@ pub fn init() void {
         .index = 0,
         .cpu = 0,
         .is_idle = false,
+        .migratable = false,
     };
     task_count = 1;
     cpu_state[0] = .{ .current = &tasks[0] };
@@ -519,6 +527,9 @@ pub const CreateOptions = struct {
     /// A joinable task is not recycled until `join` consumes its exit status
     /// (or `detach` releases it). In exchange, its `*Task` stays valid.
     joinable: bool = false,
+    /// Allow an idle CPU to steal this task while it is ready. The task starts
+    /// on `cpu` but may move; wakeups still target its current CPU.
+    migratable: bool = false,
 };
 
 pub fn create(name: []const u8, entry: Entry, stack: []u8) ?*Task {
@@ -555,7 +566,7 @@ pub fn createEx(name: []const u8, entry: Entry, stack: []u8, options: CreateOpti
 
     const guard = task_lock.acquire();
     defer guard.release();
-    return createLocked(target_cpu, name, entry, stack, options.priority, options.joinable);
+    return createLocked(target_cpu, name, entry, stack, options.priority, options.joinable, options.migratable);
 }
 
 fn createLocked(
@@ -565,6 +576,7 @@ fn createLocked(
     stack: []u8,
     priority: Priority,
     joinable: bool,
+    migratable: bool,
 ) ?*Task {
     const index = findSlotLocked() orelse return null;
     const top = stackTop(stack) orelse return null;
@@ -593,6 +605,7 @@ fn createLocked(
         .index = index,
         .cpu = target_cpu,
         .is_idle = false,
+        .migratable = migratable,
     };
     if (index == task_count) task_count += 1;
 
@@ -660,6 +673,7 @@ fn createUserLocked(
         .index = index,
         .cpu = target_cpu,
         .is_idle = false,
+        .migratable = false,
     };
     if (index == task_count) task_count += 1;
 
@@ -736,6 +750,9 @@ pub fn timerInterrupt(saved_rsp: u64) u64 {
         }
         return switchTaskLocked(index, next);
     }
+    if (current_task.is_idle) {
+        if (stealReadyLocked(index)) |next| return switchTaskLocked(index, next);
+    }
     return saved_rsp;
 }
 
@@ -762,6 +779,9 @@ pub fn rescheduleInterrupt(saved_rsp: u64) u64 {
             current_task.ready_tick = @atomicLoad(u64, &cpu_ticks[index], .monotonic);
         }
         return switchTaskLocked(index, next);
+    }
+    if (current_task.is_idle) {
+        if (stealReadyLocked(index)) |next| return switchTaskLocked(index, next);
     }
     return saved_rsp;
 }
@@ -1217,6 +1237,74 @@ pub fn rescheduleCount() u64 {
     return @atomicLoad(u64, &reschedule_count, .monotonic);
 }
 
+/// Number of ready tasks moved between CPUs by load balancing.
+pub fn migrationCount() u64 {
+    return @atomicLoad(u64, &migrations, .monotonic);
+}
+
+pub const TaskInfo = struct {
+    id: u32,
+    name: []const u8,
+    state: TaskState,
+    cpu: u32,
+    ticks: u64,
+    priority: Priority,
+    is_user: bool,
+    is_idle: bool,
+    migratable: bool,
+};
+
+/// Number of allocated task slots, including idle and finished-but-unreaped
+/// joinable tasks. Used by the shell's `ps` command.
+pub fn taskCount() usize {
+    const guard = task_lock.acquire();
+    defer guard.release();
+    return task_count;
+}
+
+pub fn taskInfoAt(index: usize) ?TaskInfo {
+    const guard = task_lock.acquire();
+    defer guard.release();
+    if (index >= task_count) return null;
+    const task = &tasks[index];
+    return .{
+        .id = task.id,
+        .name = task.name,
+        .state = task.state,
+        .cpu = task.cpu,
+        .ticks = task.ticks,
+        .priority = task.priority,
+        .is_user = task.is_user,
+        .is_idle = task.is_idle,
+        .migratable = task.migratable,
+    };
+}
+
+/// Lock-free snapshots for the panic path. These deliberately do not take
+/// `task_lock`: a panic may have interrupted a CPU that already holds it. The
+/// values are best-effort, which is all a diagnostic dump needs.
+pub fn panicCpuOnline(index: u32) bool {
+    if (index >= max_cpus) return false;
+    return (@atomicLoad(u64, &online_mask, .acquire) & (@as(u64, 1) << @intCast(index))) != 0;
+}
+
+pub fn panicCpuTicks(index: u32) u64 {
+    if (index >= max_cpus) return 0;
+    return @atomicLoad(u64, &cpu_ticks[index], .monotonic);
+}
+
+pub fn panicCurrentId(index: u32) u32 {
+    if (index >= max_cpus) return 0;
+    const task = cpu_state[index].current orelse return 0;
+    return task.id;
+}
+
+pub fn panicCurrentName(index: u32) []const u8 {
+    if (index >= max_cpus) return "?";
+    const task = cpu_state[index].current orelse return "none";
+    return task.name;
+}
+
 pub fn stats() Stats {
     const index = cpu.currentIndex();
     const guard = task_lock.acquire();
@@ -1368,6 +1456,40 @@ fn pickNextLocked(index: u32) ?*Task {
     return best;
 }
 
+/// Take one ready migratable task from another CPU. Called only when this CPU
+/// has no local ready task and is about to idle, so it cannot starve the local
+/// run queue. The task's wakeups follow `task.cpu`, which is updated here under
+/// `task_lock`; a wake that raced with the steal either targets the old CPU
+/// (harmless reschedule) or the new one.
+fn stealReadyLocked(index: u32) ?*Task {
+    if (task_count == 0) return null;
+
+    const now = @atomicLoad(u64, &cpu_ticks[index], .monotonic);
+    var best: ?*Task = null;
+    var best_score: u64 = 0;
+
+    var slot: usize = 0;
+    while (slot < task_count) : (slot += 1) {
+        const task = &tasks[slot];
+        if (task.state != .ready or task.is_idle or !task.migratable) continue;
+        if (task.cpu == index) continue;
+
+        const age = now -% task.ready_tick;
+        const score = task.priority.weight() +% age;
+        if (best == null or score > best_score) {
+            best = task;
+            best_score = score;
+        }
+    }
+
+    if (best) |task| {
+        task.cpu = index;
+        task.ready_tick = now;
+        _ = @atomicRmw(u64, &migrations, .Add, 1, .monotonic);
+    }
+    return best;
+}
+
 fn switchTaskLocked(index: u32, next: *Task) u64 {
     next.state = .running;
     cpu_state[index].current = next;
@@ -1407,6 +1529,7 @@ fn ensureIdleLocked(index: u32) ?*Task {
         .index = slot,
         .cpu = index,
         .is_idle = true,
+        .migratable = false,
     };
     if (slot == task_count) task_count += 1;
 
