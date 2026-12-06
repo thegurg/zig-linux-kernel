@@ -59,15 +59,16 @@ zig build -Doptimize=ReleaseSmall
 LLVM is required because the self-hosted x86_64 backend in Zig 0.17 ignores
 custom linker scripts.
 
-The build creates four executables from the same `src/main.zig` root, passing
+The build creates five executables from the same `src/main.zig` root, passing
 different `build_options`:
 
-| Artifact | `exit_after_boot` | `test_page_fault` | `force_pit` | Use |
-| --- | --- | --- | --- | --- |
-| `zig-kernel` | `false` | `false` | `false` | Installed normal kernel; `zig build run`. |
-| `zig-kernel-selftest` | `true` | `false` | `false` | Smoke tests; `zig build test`. |
-| `zig-kernel-fault-test` | `false` | `true` | `false` | Deliberate `#PF`; `zig build test`. |
-| `zig-kernel-fallback` | `false` | `false` | `true` | Forces the PIT timer path and the tick clocksource; `zig build test`. |
+| Artifact | `exit_after_boot` | `test_page_fault` | `force_pit` | `test_panic` | Use |
+| --- | --- | --- | --- | --- | --- |
+| `zig-kernel` | `false` | `false` | `false` | `false` | Installed normal kernel; `zig build run`. |
+| `zig-kernel-selftest` | `true` | `false` | `false` | `false` | Smoke tests; `zig build test`. |
+| `zig-kernel-fault-test` | `false` | `true` | `false` | `false` | Deliberate `#PF`; `zig build test`. |
+| `zig-kernel-fallback` | `false` | `false` | `true` | `false` | Forces the PIT timer path and the tick clocksource; `zig build test`. |
+| `zig-kernel-panic-test` | `false` | `false` | `false` | `true` | Deliberate `@panic`; verifies the stack walk and per-CPU dump; `zig build test`. |
 
 `zig build test` runs:
 
@@ -75,20 +76,22 @@ different `build_options`:
    [`src/test_root.zig`](../../src/test_root.zig);
 2. `bash tools/run.sh <selftest> --test`;
 3. `bash tools/run.sh <fault-test> --test-fault`;
-4. `bash tools/run.sh <fallback> --test-boot`.
+4. `bash tools/run.sh <fallback> --test-boot`;
+5. `bash tools/run.sh <panic-test> --test-panic`.
 
 The QEMU steps are marked as side-effecting so the build system does not treat
 them as cacheable pure commands.
 
 ## QEMU harness
 
-[`tools/run.sh`](../../tools/run.sh) accepts four forms:
+[`tools/run.sh`](../../tools/run.sh) accepts five forms:
 
 ```bash
 tools/run.sh <kernel.elf>                # interactive, serial on stdio
 tools/run.sh <kernel.elf> --test         # headless smoke test, exit code = verdict
 tools/run.sh <kernel.elf> --test-fault   # headless fault test, expects a handled #PF
 tools/run.sh <kernel.elf> --test-boot    # headless boot test, expects the PIT fallback
+tools/run.sh <kernel.elf> --test-panic   # headless panic test, expects a stack/per-CPU dump
 ```
 
 ### Default QEMU configuration
@@ -141,13 +144,15 @@ exact assertions.
 The project uses:
 
 ```bash
-zig fmt --check build.zig src
+zig fmt --check build.zig src tools
 git diff --check
+bash -n tools/run.sh
+python3 -m py_compile tools/mkdisk.py tools/mkinitramfs.py tools/dns_stub.py tools/genfont.py
 ```
 
-Both were part of the M19 validation and passed. Running `zig fmt` on
-`build.zig` and `src` keeps the Zig sources formatted; `git diff --check`
-catches trailing whitespace and conflict markers.
+All were part of the M20 validation and passed. Running `zig fmt` on
+`build.zig`, `src`, and `tools` keeps the Zig sources formatted; `git diff
+--check` catches trailing whitespace and conflict markers.
 
 The test images embed `src/user/demo.elf` (M16) and `src/user/proc.elf` (M17).
 Both files are checked in, so a normal build does not need binutils. After
@@ -242,21 +247,23 @@ the no-AP path; `2` through `8` exercise AP bring-up and the SMP stress test.
 ### Interactive run appears to hang
 
 The normal kernel is designed to stay alive after boot and hand control to the
-idle task, so `tools/run.sh` without a test mode does not return on its own.
-Use `Ctrl-C` or the QEMU monitor to stop it. In smoke and fault-test modes, a
-90-second timeout turns a hang into status 124; the fallback-boot mode expects
-the idle timeout and uses 20 seconds.
+idle task (and the serial shell task), so `tools/run.sh` without a test mode does
+not return on its own. Use `Ctrl-C` or the QEMU monitor to stop it. In selftest
+mode, a 120-second timeout turns a hang into status 124; fault and panic modes
+use 35 seconds; the fallback-boot mode expects the idle timeout and uses 20
+seconds.
 
 ## Implementation status
 
 | Feature | Status | Notes |
 | --- | --- | --- |
 | Reproducible Zig build | **IMPLEMENTED** | Pinned Zig version, vendored Limine. |
-| Normal/selftest/fault/fallback variants | **IMPLEMENTED** | Built from the same root. |
+| Normal/selftest/fault/fallback/panic variants | **IMPLEMENTED** | Built from the same root. |
 | UEFI QEMU harness without root | **IMPLEMENTED** | `vvfat` ESP; no mtools/xorriso/losetup. |
 | KVM with TCG fallback | **IMPLEMENTED** | Selected from `/dev/kvm` access. |
 | Dynamic smoke-test CPU assertion | **IMPLEMENTED** | Derived from `ZIG_KERNEL_SMP`; verified with 1, 2, and 4 CPUs. |
 | Fallback-boot assertion | **IMPLEMENTED** | `force_pit` image must log the PIT timer and idle transition. |
+| Panic-test assertion | **IMPLEMENTED** | Dedicated `test_panic` image must log the stack walk and per-CPU dump. |
 | Embedded user fixtures | **IMPLEMENTED** | `src/user/demo.elf` and `src/user/proc.elf` are checked in and regenerated by `tools/build-user.sh`. |
 | Generated storage fixtures | **IMPLEMENTED** | `tools/mkdisk.py` and `tools/mkinitramfs.py` build the FAT16 disk and ustar module with the Python standard library. |
 | QEMU user-mode network | **IMPLEMENTED** | Legacy virtio-net device plus a deterministic host DNS stub for the smoke test. |

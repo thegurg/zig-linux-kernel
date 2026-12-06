@@ -2,15 +2,14 @@
 
 **Purpose:** record correctness hazards, unsafe assumptions, and current
 limitations that are visible in the source. This document describes the state
-after M19; **RESOLVED** entries are kept so the audit trail and the remaining
+after M20; **RESOLVED** entries are kept so the audit trail and the remaining
 work stay separate.
 
 > **Status legend:** **OPEN** means the issue exists in the current source.
 > **PARTIAL** means a feature exists but has a documented limitation.
 > **DEFERRED** means the issue is intentionally out of scope for the current
 > milestone and is tracked in the [roadmap](roadmap.md). **RESOLVED** means the
-> issue was fixed in the pre-M11 bugfix pass, M11, M12, M13, M14, M15, M16, or
-> M19.
+> issue was fixed in the pre-M11 bugfix pass or in M11 through M20.
 
 ## Critical
 
@@ -105,16 +104,19 @@ channel 2 remains a calibration-only reference and is never an interrupt source.
 An IOAPIC-delivered fixed interrupt is acknowledged with a LAPIC EOI; the legacy
 PIC path keeps its separate PIC EOI.
 
-### 6. AP NMI handling is not tested
+### 6. NMI support is limited to counters and delivery
 
 **Status: PARTIAL.** **Sources:**
+[`src/watchdog.zig`](../../src/watchdog.zig),
 [`src/arch/x86_64/interrupts.S`](../../src/arch/x86_64/interrupts.S),
 [`src/arch/x86_64/idt.zig`](../../src/arch/x86_64/idt.zig).
 
-AP exceptions now save and restore the per-CPU task FPU state, and AP `int3` is
-tested. NMI has no dedicated handler or test. The console used by the exception
-dispatcher is locked, but an NMI arriving while a CPU holds an IRQ-safe lock
-would still see the normal exception path rather than an NMI-safe path.
+M20 adds a dedicated NMI gate on IST2, an atomic-only handler, and LAPIC NMI
+delivery. The test sends an NMI to another CPU, observes the counter, and checks
+that the target keeps ticking. The handler deliberately takes no ordinary locks,
+allocates nothing, and does not read scheduler state, so it is safe when the
+interrupted CPU holds a lock. It does not yet detect a stalled CPU, reset a
+watchdog, or handle nested NMIs specially.
 
 ## Medium
 
@@ -127,17 +129,21 @@ would still see the normal exception path rather than an NMI-safe path.
 - The task table has 32 slots, including boot and one idle task per CPU.
 - `max_cpus` is 8; larger MP responses are rejected.
 - AP boot/task stacks are 16 KiB; the BSP kernel stack is 64 KiB; each #DF IST
-  stack is 8 KiB.
+  stack is 8 KiB and each NMI IST stack is 8 KiB.
 - Wait queues hold at most `max_tasks` waiters.
 - The VFS has eight mount slots and a 32-byte mount prefix; the virtio-blk
   driver allows one outstanding request and a 512-entry queue ceiling.
 
-### 8. No task migration or load balancing
+### 8. Migration is idle-path work stealing only
 
-**Status: DEFERRED (M20).** Every task is pinned at creation and never migrates.
-M15 added priority levels and single-waiter join, so the scheduler now has
-weighted selection and exit statuses, but a ready task cannot move to an idle
-CPU. Tests still poll `finishedCount()` for tasks that are not joinable.
+**Status: PARTIAL.** **Source:** [`src/sched.zig`](../../src/sched.zig).
+
+Tasks still default to pinned at creation. `CreateOptions.migratable = true`
+lets an idle CPU steal a ready task from another CPU, updating `task.cpu` under
+`task_lock`; wakeups follow the current CPU. There is no periodic load metric, no
+rebalancing of running tasks, and no migration of user address spaces. A busy CPU
+that blocks a task goes to its idle task rather than immediately stealing, which
+avoids draining the ready queue but adds up to one timer tick of steal latency.
 
 ### 9. Static, caller-owned task stacks
 
@@ -160,7 +166,7 @@ from the PMM while holding `table_lock`, so the lock order is `table_lock` befor
 [`src/test_root.zig`](../../src/test_root.zig),
 [`tools/run.sh`](../../tools/run.sh).
 
-Covered in M11, M12, M13, M14, M15, M16, M17, M18, and M19:
+Covered in M11, M12, M13, M14, M15, M16, M17, M18, M19, and M20:
 
 - AP scheduler workers, cross-CPU wake, AP `int3`/FPU state, TLB shootdown, and
   nested `IrqSpinLock` guards;
@@ -186,18 +192,26 @@ Covered in M11, M12, M13, M14, M15, M16, M17, M18, and M19:
 - legacy virtio-net identification, MAC negotiation, both split queues, ARP
   resolution of the gateway, an ICMP echo reply, ICMP and UDP over loopback,
   and a DNS query/answer through the deterministic host stub;
-- the `force_pit` fallback boot path;
+- the scripted serial shell, panic stack walk and per-CPU dump, cross-CPU NMI
+  delivery and return, opt-in ready-task migration, PMM/VMM/heap failure
+  injection, and the mixed allocation/TLB/timer/user stress run;
+- the `force_pit` fallback boot path and the dedicated panic-test image;
 - the smoke assertion builds its expected `smp: cpus=<N>` string from
-  `ZIG_KERNEL_SMP`, and checks the M11-M19 result markers.
+  `ZIG_KERNEL_SMP`, and checks the M11-M20 result markers.
 
 Still open:
 
-- no AP NMI test;
+- the shell test calls `execute()` directly rather than feeding COM1 input;
+- panic unwinding is tested on one frame-pointer chain only;
+- no nested-NMI, NMI-under-lock, hang-detection, or watchdog-reset test;
+- no long-running fairness or repeated-migration test;
+- no test for migration under a full task table or with running tasks;
+- failure injection covers only the three documented entry points;
+- the stress run is bounded and not a long soak;
 - no test for ISA IRQs other than IRQ0, level-triggered ISOs, multiple IOAPICs,
   or MSI/MSI-X;
 - no corrupted-ACPI-table injection test;
 - no cross-CPU mutex/condition stress test;
-- no allocator test under PMM exhaustion or mapping failure;
 - no TSC-sync timeout or out-of-tolerance-offset test;
 - no concurrent-joiner, `detach`-race, or joined-slot-reuse stress test;
 - no FAT32-on-device, fragmented-file, corrupt-chain, long-LFN, FAT-write,
@@ -369,13 +383,13 @@ a CPU without NX cannot run the kernel.
 [`src/process.zig`](../../src/process.zig),
 [`src/sched.zig`](../../src/sched.zig), [`src/memory/vmm.zig`](../../src/memory/vmm.zig).
 
-A process is pinned to the CPU selected at `spawn`. The address space cannot
-migrate because the scheduler has no migration path. This is why teardown needs
-no remote TLB shootdown: `finishTaskLocked` detaches the root and switches to the
+A process is pinned to the CPU selected at `spawn`. The process layer never sets
+`migratable`, so the address space cannot migrate. This is why teardown needs no
+remote TLB shootdown: `finishTaskLocked` detaches the root and switches to the
 kernel root under `task_lock`, then frees the low half after releasing the lock.
 `process.reap` then detaches the finished task and frees its kernel stack. Any
-future migration must add an address-space ownership rule and a remote shootdown
-before the old root is freed.
+future process migration must add an address-space ownership rule and a remote
+shootdown before the old root is freed.
 
 ### 23. The syscall ABI is still test-only
 
@@ -444,7 +458,7 @@ virtqueue layout arithmetic is also duplicated between `virtio_blk.zig` and
 | --- | --- | --- |
 | `IrqSpinLock` correctness | **IMPLEMENTED** | Per-acquisition guard; verified by the full scheduler suite. |
 | GS-relative per-CPU layout | **IMPLEMENTED** | `extern struct` plus compile-time offset checks. |
-| SMP scheduling | **IMPLEMENTED** | Per-CPU current/idle state; pinned tasks. |
+| SMP scheduling | **IMPLEMENTED** | Per-CPU current/idle state; pinned by default with opt-in ready-task migration. |
 | Cross-CPU wakeups / IPIs | **IMPLEMENTED** | LAPIC/x2APIC, vectors 240/241/242/255. |
 | AP exception/FPU safety | **IMPLEMENTED** | `%gs:0` per-CPU FXSAVE; AP `int3` test. |
 | TLB shootdown | **IMPLEMENTED** | Lock-free mailboxes; waits for every acknowledgement. |
@@ -461,7 +475,11 @@ virtqueue layout arithmetic is also duplicated between `virtio_blk.zig` and
 | Process lifecycle | **IMPLEMENTED** | Process table, spawn/wait/reap, stored status, generation handles. |
 | Ring-3 process API | **DEFERRED** | No spawn/wait/reap syscalls, fd table, or `exec`. |
 | NX on kernel mappings | **DEFERRED** | User half only; kernel data pages remain executable. |
-| Task migration | **DEFERRED** | Planned for M20. |
+| Ready-task migration | **PARTIAL** | Idle-path work stealing for `migratable` tasks; no periodic balancing. |
+| Panic diagnostics | **PARTIAL** | Frame-pointer walk and per-CPU dump; no DWARF/CFI unwinder. |
+| NMI watchdog | **PARTIAL** | Delivery, IST2, atomic counters; no hang detection or reset. |
+| Serial shell | **PARTIAL** | Eight read-only commands; no history, piping, or filesystem commands. |
+| Failure injection | **PARTIAL** | Test-only hooks for PMM, VMM map, and heap growth. |
 | ACPI/MADT discovery | **IMPLEMENTED** | Validated RSDP/XSDT/RSDT/MADT; BSP-only; narrow table coverage. |
 | IOAPIC routing | **IMPLEMENTED** | Uncached MMIO, redirection read/write, mask/unmask, IRQ0 delivery test. |
 | PCI enumeration | **IMPLEMENTED** | Legacy `0xCF8`/`0xCFC`, BAR decode, capability walk; ECAM is deferred. |
@@ -476,8 +494,8 @@ virtqueue layout arithmetic is also duplicated between `virtio_blk.zig` and
 | Ethernet/ARP/IPv4/ICMP/UDP | **IMPLEMENTED** | Checksums, gateway routing, loopback; no fragmentation or reassembly. |
 | UDP sockets | **PARTIAL** | Eight fixed slots, one pending datagram each, kernel-side only. |
 | DNS | **PARTIAL** | A/IN query and answer parsing; one attempt; deterministic test stub. |
-| TCP, DHCP, IPv6, socket syscalls | **DEFERRED** | Planned after M19. |
-| Test coverage | **PARTIAL** | M11-M19 tests added; gaps listed above. |
+| TCP, DHCP, IPv6, socket syscalls | **DEFERRED** | Planned after M20. |
+| Test coverage | **PARTIAL** | M11-M20 tests added; gaps listed above. |
 | Resource limits | **PARTIAL** | 4 GiB PMM, 64 MiB heap, 32 tasks, 16 processes, 8 CPUs. |
 
 ## Related documentation

@@ -4,9 +4,8 @@
 in this document is implemented unless it is also described as implemented in
 the architecture documents.
 
-**Current status:** M0-M19 are complete and validated through the QEMU test
-flow. M20 is the next milestone and is recorded below with its scope and
-verification criteria.
+**Current status:** M0-M20 are complete and validated through the QEMU test
+flow. Later work is recorded separately at the end of this document.
 
 ## Pre-M11 bugfix pass (complete)
 
@@ -754,7 +753,7 @@ one pending datagram per UDP socket, and no ring-3 socket syscalls. These are
 recorded in [technical debt](../development/technical-debt.md) and in the
 [network architecture page](../architecture/network.md).
 
-## M20: robustness, SMP maturity, and observability (planned)
+## M20: robustness, SMP maturity, and observability (complete)
 
 ### Goal
 
@@ -787,6 +786,93 @@ Make the kernel diagnosable and hard to break under stress.
 - Failure injection returns errors without panicking or leaking resources.
 - Migration is observed on more than one CPU without lost wakeups.
 - A sustained stress run passes under KVM and TCG.
+
+### Results
+
+M20 landed with all six pieces and a dedicated panic-test image.
+
+- [`src/shell.zig`](../../src/shell.zig) implements the eight read-only commands.
+  `execute()` is reusable from the selftest, while `taskEntry()` is the
+  interactive COM1 task created on the normal boot path. `serial.tryReadByte()`
+  adds non-blocking COM1 input; the shell sleeps instead of spinning when idle.
+  `sched.taskCount`/`taskInfoAt` provide the `ps` snapshot, and `vfs.mountAt`
+  provides the `mounts` view.
+- [`src/diagnostics.zig`](../../src/diagnostics.zig) replaces the old one-line
+  panic. It writes directly to COM1 without the console/serial locks, dumps a
+  lock-free per-CPU snapshot, and walks the RBP chain with translation and
+  canonical-address checks. The build keeps `-fno-omit-frame-pointer`.
+- [`src/watchdog.zig`](../../src/watchdog.zig) records NMI counts and the
+  interrupted RIP with atomics. `lapic.sendNmi` uses ICR delivery mode 4 in both
+  xAPIC and x2APIC modes. The IDT installs vector 2 with IST2, backed by a
+  per-CPU 8 KiB NMI stack in the TSS. `isr_dispatch` handles vector 2 before the
+  generic exception path; the handler takes no ordinary locks, allocates
+  nothing, does not block, and does not read scheduler state.
+- [`src/sched.zig`](../../src/sched.zig) adds `Task.migratable` and
+  `CreateOptions.migratable` (default `false`). An idle CPU steals one ready
+  migratable task from another CPU under `task_lock`, updates `task.cpu`, and
+  counts the migration. Wakeups follow the current CPU. A blocking CPU goes to
+  idle instead of stealing immediately, so one CPU cannot drain the ready queue
+  before the other idle CPUs tick.
+- [`src/memory/pmm.zig`](../../src/memory/pmm.zig),
+  [`src/memory/vmm.zig`](../../src/memory/vmm.zig), and
+  [`src/memory/heap.zig`](../../src/memory/heap.zig) add one-shot
+  `failNextAlloc`, `failNextMap`, and `failNextGrow` hooks plus
+  `heap.growForTest`. The selftest verifies error propagation, retry, and no
+  leaked pages or mapped bytes.
+- The M20 stress test combines heap allocation, map/unmap with TLB shootdowns,
+  clock reads, sleeps, and two user processes. Worker address ranges are
+  pre-mapped so the measured PMM free-page count must return exactly to
+  baseline.
+- [`build.zig`](../../build.zig) adds the `test_panic` option and a fifth panic
+  image; [`tools/run.sh`](../../tools/run.sh) adds `--test-panic` and the M20
+  marker assertions.
+
+Validation ran the full matrix: default KVM, TCG, `SMP=2`, `SMP=1`, and Debug
+all passed. The default run logged:
+
+```text
+selftest: checking M20 robustness and observability
+m20: shell script begin
+commands: help ps mem cpus time pci mounts net
+shell: help commands=8
+shell: mem total_pages=49759 free_pages=49710 used_pages=49 heap_mapped=65536 ...
+shell: cpus online=4 mask=0xf
+shell: time source=tsc ns=... ticks=... hz=100 tsc_hz=... synced=4
+shell: pci devices=8
+shell: mounts count=2
+shell: net configured=1 mac=52:54:00:12:34:56 ip=10.0.2.15 gateway=10.0.2.2 dns=10.0.2.3
+shell: ps tasks=8
+shell: script done
+m20: failure injection pmm=ok vmm=ok heap=ok free_pages=49759 heap_mapped=65536->131072
+m20: nmi target=1 count=1 total=1 rip=0xffffffff80048c22 ticks=107->108
+m20: migration workers=4 observed_cpus=3 migrations=4 mask=0xe
+m20: stress workers=4 user=1 errors=0 tlb=160 free_pages=49739->49739
+selftest: M20 checks passed
+```
+
+The panic-test image logged:
+
+```text
+selftest: triggering panic diagnostics
+[panic] M20 panic test
+panic: current cpu=0
+panic: per-cpu dump
+panic: cpu=0 lapic=0 online=1 ticks=0 task=0 name=boot
+panic: cpu=1 lapic=1 online=1 ticks=0 task=5 name=idle
+panic: stack
+panic: frame=0 rip=0xffffffff800163fc
+...
+panic: frames=5
+```
+
+Limitations carried forward: the shell is read-only and single-line; panic
+unwinding relies on frame pointers and stops at the first suspicious frame; the
+NMI watchdog records counters but does not reset a stuck CPU; migration is
+idle-path work stealing with no periodic balancing or running-task migration;
+failure injection covers three entry points; and the stress test is bounded
+rather than a long soak. These are recorded in
+[technical debt](../development/technical-debt.md) and in the
+[diagnostics page](../architecture/diagnostics.md).
 
 ## Later work
 
@@ -829,7 +915,7 @@ dependency, not by priority.
 | M17 | **IMPLEMENTED** | General `ET_EXEC` ELF64 validation, W^X/NX, `argc`/`argv`/`envp`, stack guard page, `spawn`/`wait`/`reap`, process table, generation handles, leak-free teardown. |
 | M18 | **IMPLEMENTED** | Legacy PCI enumeration, virtio-blk polling, block layer, VFS, FAT16/FAT32, initramfs, generated fixtures. |
 | M19 | **IMPLEMENTED** | Legacy virtio-net polling, Ethernet/ARP/IPv4/ICMP/UDP, loopback, fixed UDP sockets, DNS client and deterministic stub. |
-| M20 | **PLANNED** | Shell, panic unwinding, cross-CPU NMI watchdog, migration, failure injection, stress. |
+| M20 | **IMPLEMENTED** | Serial shell, panic unwinding and per-CPU dump, cross-CPU NMI watchdog, opt-in ready-task migration, PMM/VMM/heap failure injection, mixed stress, panic-test image. |
 
 ## Related documentation
 

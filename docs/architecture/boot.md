@@ -93,9 +93,10 @@ initialization print an error and exit QEMU with the failure code.
 2. `cpu.enableSse()` so compiler-generated SSE code is legal before any
    non-trivial Zig code runs.
 3. Initialize COM1 and print `zig-kernel: early boot`.
-4. `gdt.init()`: build the GDT, per-CPU TSS descriptors, and #DF IST stacks;
-   load CPU 0's GDT/TSS.
-5. `idt.init()`: install exception, IRQ, scheduler, and IPI gates; load the IDT.
+4. `gdt.init()`: build the GDT, per-CPU TSS descriptors, and per-CPU #DF and
+   NMI IST stacks; load CPU 0's GDT/TSS.
+5. `idt.init()`: install exception, IRQ, scheduler, and IPI gates (NMI uses IST2);
+   load the IDT.
 6. `pic.remap(0x20, 0x28)`: remap the 8259 PIC to vectors 32-47 and mask all
    lines.
 7. `cpu.initPerCpu(0, 0)`: install the boot per-CPU block so `%gs:0` always
@@ -128,19 +129,21 @@ initialization print an error and exit QEMU with the failure code.
     logs `time: sync cpus=<N> skew=<ns> ns`.
 20. Branch into the test variant or normal operation. The normal path prints the
     version summary, starts CPU 0's periodic LAPIC timer (or the PIT fallback),
-    and exits the boot task into the BSP idle task.
+    creates the serial shell task, and exits the boot task into the BSP idle
+    task.
 
 ## Boot variants
 
-The build creates four images from the same source using `build_options` in
+The build creates five images from the same source using `build_options` in
 [`build.zig`](../../build.zig).
 
 | Variant | Options | Behavior |
 | --- | --- | --- |
-| Normal kernel | `exit_after_boot = false`, `test_page_fault = false`, `force_pit = false` | Reports boot information, starts the APs into their scheduler idle loops, starts CPU 0's LAPIC timer (PIT fallback if calibration failed), and exits the boot task into the BSP idle task. |
-| Selftest kernel | `exit_after_boot = true`, `test_page_fault = false`, `force_pit = false` | Skips the early AP release, runs the M1c-M17 self-tests, then `selftestSmp()` starts the APs and runs the M11 SMP, M12 allocator/TLB, M13 per-CPU timer, M14 ACPI/IOAPIC/CPU 0 timer, M15 time/join/priority/deadline, M16 ring-3/address-space, and M17 ELF/process-lifecycle checks; M18 then enumerates PCI, initializes legacy virtio-blk, mounts FAT and the Limine-module initramfs, and runs `INIT.ELF`; M19 initializes legacy virtio-net, resolves and pings the gateway, exercises loopback and UDP, and queries the deterministic DNS stub; it finally triggers `int3` and exits QEMU with success. |
-| Fault-test kernel | `exit_after_boot = false`, `test_page_fault = true`, `force_pit = false` | Starts the APs into their scheduler idle loops, then deliberately dereferences NULL to exercise the #PF path and the failure exit. |
-| Fallback kernel | `exit_after_boot = false`, `test_page_fault = false`, `force_pit = true` | Boots normally but forces the PIT IRQ0 timer path and the tick clocksource so `--test-boot` can assert the fallback. |
+| Normal kernel | `exit_after_boot = false`, `test_page_fault = false`, `force_pit = false`, `test_panic = false` | Reports boot information, starts the APs into their scheduler idle loops, starts CPU 0's LAPIC timer (PIT fallback if calibration failed), creates the serial shell task, and exits the boot task into the BSP idle task. |
+| Selftest kernel | `exit_after_boot = true`, `test_page_fault = false`, `force_pit = false`, `test_panic = false` | Skips the early AP release, runs the M1c-M17 self-tests, then `selftestSmp()` starts the APs and runs the M11 SMP, M12 allocator/TLB, M13 per-CPU timer, M14 ACPI/IOAPIC/CPU 0 timer, M15 time/join/priority/deadline, M16 ring-3/address-space, and M17 ELF/process-lifecycle checks; M18 then enumerates PCI, initializes legacy virtio-blk, mounts FAT and the Limine-module initramfs, and runs `INIT.ELF`; M19 initializes legacy virtio-net, resolves and pings the gateway, exercises loopback and UDP, and queries the deterministic DNS stub; M20 drives the serial shell, injects PMM/VMM/heap failures, delivers an NMI to another CPU, observes migratable-task stealing, and runs the mixed stress test; it finally triggers `int3` and exits QEMU with success. |
+| Fault-test kernel | `exit_after_boot = false`, `test_page_fault = true`, `force_pit = false`, `test_panic = false` | Starts the APs into their scheduler idle loops, then deliberately dereferences NULL to exercise the #PF path and the failure exit. |
+| Fallback kernel | `exit_after_boot = false`, `test_page_fault = false`, `force_pit = true`, `test_panic = false` | Boots normally but forces the PIT IRQ0 timer path and the tick clocksource so `--test-boot` can assert the fallback. |
+| Panic-test kernel | `exit_after_boot = false`, `test_page_fault = false`, `force_pit = false`, `test_panic = true` | Walks a deliberate `noinline` call chain into `@panic` so `--test-panic` can assert the frame-pointer stack walk, the per-CPU dump, and the failure exit. |
 
 Normal operation after the report is:
 
@@ -151,6 +154,7 @@ if (!force_pit and lapic_timer_ready and lapic.startPeriodicTimer(sched.timer_ve
 else
     pit.init(100); pic.unmask(0)
     console.print("timer: source=pit, 100 Hz, IRQ0 unmasked\n")
+create the serial shell task on CPU 0
 console.write("scheduler: boot task exiting to idle (interrupts enabled there)\n")
 sched.exit()
 ```
@@ -191,10 +195,10 @@ time out after roughly one million polls instead of hanging on a dead UART.
 | --- | --- | --- |
 | Limine/UEFI boot | **IMPLEMENTED** | UEFI only; vendored `BOOTX64.EFI`. |
 | Higher-half linker layout | **IMPLEMENTED** | Four page-aligned `PT_LOAD` segments. |
-| Own kernel stack | **IMPLEMENTED** | 64 KiB `kernel_stack`; 8 KiB per-CPU #DF IST. |
+| Own kernel stack | **IMPLEMENTED** | 64 KiB `kernel_stack`; 8 KiB per-CPU #DF IST1 and 8 KiB NMI IST2. |
 | Limine base-revision check | **IMPLEMENTED** | Rejects unsupported revisions. |
 | Framebuffer + serial console | **IMPLEMENTED** | Requires 32-bpp framebuffer; serial always available. |
-| Normal/selftest/fault/fallback variants | **IMPLEMENTED** | Selected at build time. |
+| Normal/selftest/fault/fallback/panic variants | **IMPLEMENTED** | Selected at build time. |
 | BIOS boot path | **PLANNED** | Not present in the current build. |
 
 ## Related documentation

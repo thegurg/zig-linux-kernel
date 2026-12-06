@@ -6,12 +6,13 @@ I/O APIC, the local APIC/IPIs, timekeeping, and the interrupt-facing FPU state.
 
 **Implementation status:** CPU bring-up, GDT/TSS, IDT, exception dispatch,
 PIC/PIT, ACPI/MADT parsing, IOAPIC redirection, LAPIC/x2APIC, IPI dispatch,
-per-CPU LAPIC timers, per-CPU interrupt-time FPU save/restore, and the monotonic
-time base are **IMPLEMENTED**. The preferred clocksource is the invariant TSC,
-calibrated against PIT channel 2 and synchronized across CPUs with IPI 243; a
-calibrated 100 Hz tick fallback preserves the public API. CPU 0 and every AP use
-a periodic LAPIC timer on vector 242; the PIT IRQ0 path remains the fallback. See
-[technical debt](../development/technical-debt.md).
+per-CPU LAPIC timers, per-CPU interrupt-time FPU save/restore, the NMI IST path,
+and the monotonic time base are **IMPLEMENTED**. The preferred clocksource is the
+invariant TSC, calibrated against PIT channel 2 and synchronized across CPUs with
+IPI 243; a calibrated 100 Hz tick fallback preserves the public API. CPU 0 and
+every AP use a periodic LAPIC timer on vector 242; the PIT IRQ0 path remains the
+fallback. See [technical debt](../development/technical-debt.md) and
+[diagnostics](diagnostics.md).
 
 ## SSE and FPU enablement
 
@@ -88,10 +89,10 @@ long-mode GDT:
 - CPU 0 is the BSP; its TSS selector is `0x28`. CPU N uses
   `0x28 + N * 0x10`.
 - Each TSS is 104 bytes and is built byte-wise because fields are unaligned.
-  `RSP0` is at offset `0x04`, `IST1` at `0x24`, and the I/O map base at `0x66`
-  (`0xffff`, meaning no I/O permission bitmap).
-- Every CPU gets an 8 KiB double-fault stack; `IST1` points at it and vector 8
-  (`#DF`) uses IST index 1.
+  `RSP0` is at offset `0x04`, `IST1` at `0x24`, `IST2` at `0x2c`, and the I/O map
+  base at `0x66` (`0xffff`, meaning no I/O permission bitmap).
+- Every CPU gets an 8 KiB double-fault stack (`IST1`) and an 8 KiB NMI stack
+  (`IST2`); vector 8 (`#DF`) uses IST index 1 and vector 2 (NMI) uses IST index 2.
 - The bootstrap kernel stack is a 64 KiB exported array, `kernel_stack`.
 
 `gdt.init()` fills all per-CPU TSS descriptors, computes the GDTR, and calls
@@ -111,7 +112,7 @@ of 16-byte gates. `idt.init()` installs:
 
 | Vectors | Handler table | Notes |
 | --- | --- | --- |
-| 0-31 | `isr_stub_table` | CPU exceptions; vector 8 uses IST1 for `#DF`. |
+| 0-31 | `isr_stub_table` | CPU exceptions; vector 8 uses IST1 for `#DF`, vector 2 uses IST2 for NMI. |
 | 32-47 | `irq_stub_table` | PIC IRQs; only IRQ0 is unmasked. |
 | 48-54 | `sched_stub_table` | Scheduler software interrupts and join. |
 | 240, 241, 243 | `ipi_stub_table[0..3]` | Reschedule, TLB-shootdown, and TSC-sync IPIs. |
@@ -209,27 +210,30 @@ this order:
 4. **Timer 242**: send a LAPIC EOI and return `sched.timerInterrupt(saved_rsp)`.
    This is the timer path on CPU 0 and every AP. An ISA IRQ routed through the
    IOAPIC uses this vector too, so it is acknowledged with a LAPIC EOI only.
-5. **Syscall 128**: call `syscall.dispatch(saved_rsp)`. The dispatcher reads the
+5. **NMI vector 2**: return `watchdog.nmiInterrupt(frame.rip)` through the
+   IST2 stack. The handler only touches atomics; it takes no ordinary lock,
+   allocates nothing, does not block, and does not read scheduler state.
+6. **Syscall 128**: call `syscall.dispatch(saved_rsp)`. The dispatcher reads the
    number and arguments from the saved frame, validates any user buffer with the
    VMM, and either rewrites `RAX` and returns the same frame or calls a scheduler
    exit/sleep/yield entry that selects a different frame.
-6. **Spurious vector 255**: return `saved_rsp` without an EOI.
-7. **IRQ 32-47**: send a PIC EOI and a LAPIC EOI. IRQ0 returns
+7. **Spurious vector 255**: return `saved_rsp` without an EOI.
+8. **IRQ 32-47**: send a PIC EOI and a LAPIC EOI. IRQ0 returns
    `sched.timerInterrupt(saved_rsp)`; all other IRQs return `saved_rsp`
    unchanged. This path is used only for legacy PIC-delivered interrupts.
-8. **Scheduler vectors 48-54**: call the matching scheduler entry and return
+9. **Scheduler vectors 48-54**: call the matching scheduler entry and return
    the saved-register base it selects.
-9. **Other exceptions**: print vector number and name, error code, RIP, CS,
-   RFLAGS, and (for user-mode frames) RSP/SS.
-10. For vector 14 (`#PF`), read `CR2` and print it.
-11. If the frame came from ring 3, terminate only the current task: print
+10. **Other exceptions**: print vector number and name, error code, RIP, CS,
+    RFLAGS, and (for user-mode frames) RSP/SS.
+11. For vector 14 (`#PF`), read `CR2` and print it.
+12. If the frame came from ring 3, terminate only the current task: print
     `user fault: task=<id>, terminating task`, convert the vector to
     `-(vector + 1)` (a user `#PF` is `-15`), and return
     `sched.exitUserFault(saved_rsp, status)`. Kernel faults still halt.
-12. For vector 3 (`int3`), print `breakpoint handled, resuming` and return
+13. For vector 3 (`int3`), print `breakpoint handled, resuming` and return
     `saved_rsp`; this is the path both the BSP smoke test and the AP exception
     test use.
-13. Any other exception is fatal: print `fatal exception, halting` and exit QEMU
+14. Any other exception is fatal: print `fatal exception, halting` and exit QEMU
     with the failure code.
 
 The dispatcher uses the global console, which has its own IRQ-safe message
@@ -251,6 +255,8 @@ before accessing APIC registers.
 - `eoi()` acknowledges the current interrupt.
 - `sendIpi(destination, vector)` sends a fixed-delivery edge IPI.
 - `sendIpiAllButSelf(vector)` uses the all-but-self shorthand.
+- `sendNmi(destination)` sends an NMI through the ICR in both xAPIC and x2APIC
+  mode; NMI delivery ignores the target's interrupt flag.
 - `calibrateTimer(hz)` programs a masked one-shot timer, measures 50 ms against
   PIT channel 2, and stores the reload count for that tick rate. It runs on the
   BSP before the APs are released; every CPU reuses the result.
@@ -398,8 +404,9 @@ the tick fallback.
 | --- | --- | --- |
 | SSE/FPU enablement | **IMPLEMENTED** | BSP in `kmain`; APs in the assembly stub before Zig code. |
 | Per-CPU GS-based state | **IMPLEMENTED** | Extern layout with `%gs:0/8/12` offsets checked at compile time; `KERNEL_GS_BASE` cleared. |
-| GDT/TSS with per-CPU #DF IST | **IMPLEMENTED** | `max_cpus = 8`; 8 KiB #DF stacks; DPL3 user code/data selectors. |
-| IDT and exception dispatch | **IMPLEMENTED** | Vectors 0-31, CR2 reporting for #PF. |
+| GDT/TSS with per-CPU #DF and NMI IST | **IMPLEMENTED** | `max_cpus = 8`; 8 KiB #DF IST1 and 8 KiB NMI IST2; DPL3 user code/data selectors. |
+| IDT and exception dispatch | **IMPLEMENTED** | Vectors 0-31, CR2 reporting for #PF, NMI special case. |
+| NMI delivery and handler | **IMPLEMENTED** | LAPIC ICR delivery mode 4, IST2 stack, atomic-only watchdog counters. |
 | IRQ stubs and full GPR save | **IMPLEMENTED** | 15 GPRs; scheduler resumption via returned base. |
 | Ring-3 `int 0x80` gate | **IMPLEMENTED** | DPL3 gate 128; `swapgs` on entry and before `iretq`. |
 | Per-task TSS `RSP0` | **IMPLEMENTED** | Scheduler writes the current task's 16 KiB kernel-stack top on every switch. |

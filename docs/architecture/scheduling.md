@@ -4,13 +4,15 @@
 operations, priorities, the deadline queue, join, idle tasks, blocking
 primitives, and FPU/SIMD context switching.
 
-**Implementation status:** per-CPU scheduling, pinned task creation, AP idle
-tasks, cross-CPU wakeups, per-CPU FPU context, timer-driven preemption on every
-CPU, a per-CPU deadline heap, priority levels with ageing, and single-waiter
-task join are **IMPLEMENTED**. CPU 0 and every AP use a periodic LAPIC timer;
-CPU 0 keeps the PIT IRQ0 path as a fallback. Deadlines and tick counters are per
-CPU. Task migration and load balancing remain **PLANNED** for M20. See
-[technical debt](../development/technical-debt.md).
+**Implementation status:** per-CPU scheduling, task creation that defaults to
+pinned, opt-in ready-task migration, AP idle tasks, cross-CPU wakeups, per-CPU
+FPU context, timer-driven preemption on every CPU, a per-CPU deadline heap,
+priority levels with ageing, and single-waiter task join are **IMPLEMENTED**. CPU
+0 and every AP use a periodic LAPIC timer; CPU 0 keeps the PIT IRQ0 path as a
+fallback. Deadlines and tick counters are per CPU. Migration is idle-path work
+stealing only; full load balancing remains **PLANNED**. See
+[technical debt](../development/technical-debt.md) and
+[diagnostics](diagnostics.md).
 
 ## Scope
 
@@ -30,14 +32,16 @@ The scheduler in [`src/sched.zig`](../../src/sched.zig) provides:
   `detach` and `exitWith`;
 - wait queues, mutexes, and condition variables that wake tasks across CPUs;
 - one idle task per online CPU, each halting when no task is ready;
+- idle-path stealing of ready tasks that opted into migration;
 - reuse of finished task slots once joinable tasks are reaped or detached;
 - per-task FPU/SIMD state saved with `fxsave64`/`fxrstor64`;
 - reschedule IPIs and TLB-shootdown IPIs on the target CPU.
 
-It does **not** provide task migration, load balancing, multiple joiners per
-task, general PCI/MSI interrupt routing, or address-space switching. Tasks are
-pinned to the CPU selected at creation. The monotonic clocksource itself is
-documented in [CPU and interrupts](cpu-interrupts.md#timekeeping-and-the-tsc).
+It does **not** provide full load balancing, periodic rebalancing, migration of
+running tasks, multiple joiners per task, or address-space migration. Tasks
+default to pinned; only `CreateOptions.migratable = true` tasks can be stolen
+while ready. The monotonic clocksource itself is documented in
+[CPU and interrupts](cpu-interrupts.md#timekeeping-and-the-tsc).
 
 ## Task model
 
@@ -63,8 +67,9 @@ documented in [CPU and interrupts](cpu-interrupts.md#timekeeping-and-the-tsc).
 | `join_waiter_id` | `u32` | Single joiner task ID, or `no_waiter`. |
 | `id` | `u32` | Monotonic task ID used by wait queues and deadlines. |
 | `index` | `usize` | Slot in the global task table. |
-| `cpu` | `u32` | CPU this task is pinned to. |
+| `cpu` | `u32` | CPU this task currently belongs to; changes when a ready migratable task is stolen. |
 | `is_idle` | `bool` | True for a per-CPU idle task. |
+| `migratable` | `bool` | True when an idle CPU may steal this task while it is ready. |
 
 `FpuState` is `[512]u8`, the size of an FXSAVE area. `Entry` is
 `*const fn () callconv(.c) void`.
@@ -357,6 +362,26 @@ starve a runnable task: every ready task eventually becomes the highest score.
 Ties fall back to the round-robin scan order. The M15 priority test creates one
 task at each level and observes the order high, normal, low.
 
+### Migration
+
+`CreateOptions.migratable` defaults to `false`. A migratable task still starts on
+the CPU in `CreateOptions.cpu`, but an idle CPU may take it while it is `ready`:
+
+- `stealReadyLocked` runs only when the current CPU has no local ready task and
+  is about to run its idle task. It scans ready, non-idle, migratable tasks whose
+  `cpu` is another CPU and picks the highest priority-plus-age score.
+- The steal updates `task.cpu` under `task_lock` and increments the migration
+  counter. Wakeups look up `task.cpu`, so a racing wake either reschedules the
+  old CPU (harmless) or the new one.
+- A CPU that blocks a task goes to its idle task rather than immediately
+  stealing, which prevents one busy CPU from draining the ready queue before
+  other idle CPUs tick.
+
+This is work stealing, not a periodic load balancer. Running tasks are never
+migrated, and there is no per-CPU load metric. The M20 test creates four
+migratable tasks on CPU 0, keeps CPU 0 from consuming them for a short window,
+and verifies that they ran on more than one CPU and still all completed.
+
 ### Sleep
 
 `sched.sleep(duration)` saves interrupts, stores a pending duration in the
@@ -535,11 +560,13 @@ The scheduler is exercised by the selftest image described in
 | M17 guard page | Writing to the unmapped stack guard faults only that process with `-15`; a sibling exits 44. |
 | M17 rejected loads | A bad header, wrong machine, overlapping segments, and an oversized stack argument are rejected. |
 | M17 reclaim | Created/destroyed address spaces and free pages match after the process run; the table ends empty. |
+| M20 migration | Four migratable tasks created on CPU 0 are observed on more than one CPU and all complete, proving no lost wakeup; single-CPU runs skip. |
 
 ## Limitations
 
-- **No migration or balancing:** every task is pinned at creation; migration is
-  planned for M20.
+- **Work stealing, not balancing:** tasks default to pinned at creation; only
+  `migratable` tasks can move, and only while ready. Running tasks are never
+  migrated and there is no periodic load metric.
 - **Priorities bias, they do not partition:** there is no strict priority
   scheduling and no priority inheritance. The wait-age policy prevents
   starvation but allows a low-priority task to run ahead of an older normal task
@@ -578,7 +605,7 @@ The scheduler is exercised by the selftest image described in
 
 | Feature | Status | Notes |
 | --- | --- | --- |
-| Per-CPU scheduler | **IMPLEMENTED** | Pinned tasks, per-CPU idle and current state; priority score with round-robin ties. |
+| Per-CPU scheduler | **IMPLEMENTED** | Pinned tasks by default, opt-in migratable ready tasks, per-CPU idle and current state; priority score with round-robin ties. |
 | Per-CPU timer preemption | **IMPLEMENTED** | LAPIC vector 242 on CPU 0 and APs; PIT IRQ0 fallback on CPU 0. |
 | Per-CPU tick counters | **IMPLEMENTED** | Independent `cpu_ticks` entries; `ticksOn(cpu)`. |
 | Cooperative yield/exit | **IMPLEMENTED** | Vectors 48 and 49. |
@@ -600,7 +627,7 @@ The scheduler is exercised by the selftest image described in
 | User exit/fault teardown | **IMPLEMENTED** | Kernel-root switch, low-half free, PML4 free; fault status `-(vector + 1)`. |
 | General process creation/reaping | **IMPLEMENTED** | Process table, `spawn`/`wait`/`reap`, stored status, generation handles. |
 | Process wait/timeout | **IMPLEMENTED** | Tick-granular polling; timeout is retryable; status survives until reaping. |
-| Task migration and balancing | **PLANNED** | M20. |
+| Ready-task migration | **IMPLEMENTED** | Idle-path stealing of `migratable` ready tasks; no periodic rebalancing or running-task migration. |
 
 ## Related documentation
 

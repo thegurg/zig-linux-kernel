@@ -1,7 +1,8 @@
 # Testing
 
 **Purpose:** describe the host tests, the QEMU selftest, the fault test, the
-fallback boot test, the harness assertions, and the validation recorded for M19.
+fallback boot test, the panic test, the harness assertions, and the validation
+recorded for M20.
 
 **Implementation status:** the test flow is **IMPLEMENTED** and is the required
 verification path for each milestone. Coverage gaps are documented below and in
@@ -12,12 +13,13 @@ verification path for each milestone. Coverage gaps are documented below and in
 | Layer | Command | What it proves |
 | --- | --- | --- |
 | Host unit tests | part of `zig build test` | The host harness, Limine bindings, and the pure FAT/tar/VFS and network packet modules run. |
-| QEMU selftest | `tools/run.sh <selftest> --test` | Boot, memory, interrupts, per-CPU scheduling, per-CPU timers, ACPI/IOAPIC delivery, synchronization, FPU, LAPIC/IPIs, concurrent allocation, and TLB-shootdown tests work together. |
+| QEMU selftest | `tools/run.sh <selftest> --test` | Boot, memory, interrupts, per-CPU scheduling, per-CPU timers, ACPI/IOAPIC delivery, synchronization, FPU, LAPIC/IPIs, concurrent allocation, TLB-shootdown, storage, networking, shell, panic diagnostics, NMI delivery, migration, failure injection, and mixed stress work together. |
 | QEMU fault test | `tools/run.sh <fault-test> --test-fault` | The `#PF` gate, `CR2` reporting, and fatal-exception exit path work. |
 | QEMU fallback boot | `tools/run.sh <fallback> --test-boot` | A `force_pit` image reaches the legacy PIT timer path and the idle transition. |
+| QEMU panic test | `tools/run.sh <panic-test> --test-panic` | The frame-pointer stack walk, per-CPU dump, and panic exit path work. |
 
-`zig build test` runs all four. It builds the selftest, fault-test, and fallback
-images with the same optimization mode as the normal build (default
+`zig build test` runs all five. It builds the selftest, fault-test, fallback, and
+panic-test images with the same optimization mode as the normal build (default
 `ReleaseSafe`).
 
 ## Host unit tests
@@ -111,8 +113,18 @@ initialization, `kmain` runs the checks in this order.
 | M19 UDP | `m19: udp loopback port=49160 bytes=21` | A bound UDP socket receives the datagram sent to `127.0.0.1`. |
 | M19 DNS | `m19: dns query name=example.com status=ok address=93.184.216.34` | A real UDP DNS query is sent through the NIC and the A answer is parsed. |
 | M19 result | `M19 checks passed` | The network group completed. |
-| `int3` | `returned from int3`, `M14 checks passed` | Triggers a breakpoint on the BSP and proves the handler resumes. |
-| Success | `M19 checks passed` | Exits QEMU successfully after `int3` returns. |
+| M20 shell | `shell: help commands=8`, `shell: mem ...`, `shell: cpus ...`, `shell: time ...`, `shell: pci ...`, `shell: mounts ...`, `shell: net configured=1 ...`, `shell: ps tasks=...`, `shell: script done` | Every shell command runs through the scripted dispatcher and prints its expected line. |
+| M20 failure injection | `m20: failure injection pmm=ok vmm=ok heap=ok ...` | PMM exhaustion, VMM map failure, and heap growth failure return errors, retry succeeds, and no page or mapped byte leaks. |
+| M20 NMI | `m20: nmi target=... count=... total=... rip=0x... ticks=...->...` | An NMI delivered to another CPU increments the handler counter and the target keeps ticking. Single-CPU runs print `m20: nmi skipped cpus=1`. |
+| M20 migration | `m20: migration workers=4 observed_cpus=... migrations=... mask=0x...` | Migratable tasks are stolen by idle CPUs, run on more than one CPU, and all complete. Single-CPU runs print `m20: migration skipped cpus=1`. |
+| M20 stress | `m20: stress workers=4 user=1 errors=0 tlb=... free_pages=...->...` | Heap, map/unmap shootdowns, timers, sleeps, and user processes run together with no errors and no leaked pages. |
+| M20 result | `M20 checks passed` | The robustness/observability group completed. |
+| `int3` | `returned from int3` | Triggers a breakpoint on the BSP and proves the handler resumes. |
+| Success | `M20 checks passed` | Exits QEMU successfully after `int3` returns. |
+
+The panic-test image additionally asserts `[panic] M20 panic test`,
+`panic: per-cpu dump`, `panic: stack`, at least one
+`panic: frame=<n> rip=0x...`, and `panic: frames=<n>`.
 
 The selftest logs diagnostic lines such as:
 
@@ -258,7 +270,24 @@ cross-cpu wake=1
 ap exception=1
 nested locks=1
 smp checks passed
+m20: shell script begin
+shell: help commands=8
+shell: mem total_pages=[0-9]+
+shell: cpus online=[0-9]+
+shell: time source=.*
+shell: pci devices=[0-9]+
+shell: mounts count=[0-9]+
+shell: net configured=1
+shell: ps tasks=[0-9]+
+shell: script done
+m20: failure injection pmm=ok vmm=ok heap=ok
+m20: nmi ...                     (or "m20: nmi skipped cpus=1")
+m20: migration workers=4 observed_cpus=...   (or "m20: migration skipped cpus=1")
+m20: stress workers=4 user=1 errors=0 tlb=... free_pages=...->...
+M20 checks passed
 ```
+
+The M20 NMI and migration assertions are conditional on `ZIG_KERNEL_SMP`.
 
 If QEMU exits 33 but a marker is missing, the harness exits 1 with
 `selftest exited successfully but the expected log is missing`.
@@ -281,19 +310,87 @@ scheduler: boot task exiting to idle
 
 A missing marker, or any other failure before the timeout, exits 1.
 
+### Panic-test mode
+
+The panic image is built with `test_panic = true`. It walks a deliberate
+`noinline` call chain into `@panic`. The harness requires QEMU status 35 and:
+
+```text
+selftest: triggering panic diagnostics
+[panic] M20 panic test
+panic: current cpu=0
+panic: per-cpu dump
+panic: cpu=0 lapic=... online=1 ticks=... task=... name=...
+panic: stack
+panic: frame=0 rip=0x...
+panic: frames=<n>       (n >= 1)
+```
+
+A status of 124 is a timeout; any other status is unexpected.
+
 ### Exit-status handling
 
-| Status | Selftest | Fault test | Fallback boot |
-| --- | --- | --- | --- |
-| 33 | Accepted only with all log markers. | Unexpected. | Unexpected. |
-| 35 | Reported as a kernel panic. | Accepted only with the #PF markers. | Reported as a kernel panic. |
-| 124 | Reported as a timeout. | Reported as a timeout. | Expected; accepted only with the fallback markers. |
-| Other | Unexpected status. | Unexpected status. | Unexpected status. |
+| Status | Selftest | Fault test | Fallback boot | Panic test |
+| --- | --- | --- | --- | --- |
+| 33 | Accepted only with all log markers. | Unexpected. | Unexpected. | Unexpected. |
+| 35 | Reported as a kernel panic. | Accepted only with the #PF markers. | Reported as a kernel panic. | Accepted only with the panic markers. |
+| 124 | Reported as a timeout. | Reported as a timeout. | Expected; accepted only with the fallback markers. | Reported as a timeout. |
+| Other | Unexpected status. | Unexpected status. | Unexpected status. | Unexpected status. |
 
-The selftest and fault-test modes time out after 90 seconds. The fallback-boot
-mode times out after 20 seconds because the guest is expected to stay idle.
+The selftest mode times out after 120 seconds; the fault and panic modes after
+35 seconds; the fallback-boot mode after 20 seconds because the guest is
+expected to stay idle.
 
 ## Recorded validation
+
+### M20 validation
+
+M20 validation ran the full matrix:
+
+- `zig build` (default ReleaseSafe): passed;
+- default KVM `zig build test` (`SMP=4`): passed;
+- TCG `ZIG_KERNEL_NO_KVM=1 zig build test`: passed;
+- `ZIG_KERNEL_SMP=2 zig build test`: passed;
+- `ZIG_KERNEL_SMP=1 zig build test`: passed;
+- `zig build -Doptimize=Debug test`: passed;
+- `zig fmt --check build.zig src tools`, `git diff --check`, `bash -n tools/run.sh`,
+  and the Python compile checks passed.
+
+The default KVM run reported:
+
+```text
+selftest: checking M20 robustness and observability
+m20: shell script begin
+shell: help commands=8
+shell: mem total_pages=... free_pages=... used_pages=... heap_mapped=...
+shell: cpus online=4 mask=0xf
+shell: time source=tsc ns=... ticks=... hz=100 tsc_hz=... synced=4
+shell: pci devices=8
+shell: mounts count=2
+shell: net configured=1 mac=52:54:00:12:34:56 ip=10.0.2.15 gateway=10.0.2.2 dns=10.0.2.3
+shell: ps tasks=8
+shell: script done
+m20: failure injection pmm=ok vmm=ok heap=ok free_pages=... heap_mapped=65536->131072
+m20: nmi target=1 count=1 total=1 rip=0xffffffff80048c22 ticks=107->108
+m20: migration workers=4 observed_cpus=3 migrations=4 mask=0xe
+m20: stress workers=4 user=1 errors=0 tlb=160 free_pages=49739->49739
+selftest: M20 checks passed
+```
+
+The panic-test image reported:
+
+```text
+selftest: triggering panic diagnostics
+[panic] M20 panic test
+panic: current cpu=0
+panic: per-cpu dump
+panic: cpu=0 lapic=0 online=1 ticks=0 task=0 name=boot
+panic: cpu=1 lapic=1 online=1 ticks=0 task=5 name=idle
+panic: stack
+panic: frame=0 rip=0xffffffff800163fc
+...
+panic: frames=5
+```
 
 ### M19 validation
 
@@ -616,16 +713,31 @@ commit. Earlier M10-M13 validation remains in
 - ICMP coverage is echo only. There is no destination-unreachable or
   time-exceeded handling.
 - The network stack is not exercised from ring 3 and has no socket syscalls.
+- The M20 shell test drives `execute()` directly; it does not feed bytes through
+  COM1, so line editing and echo are inspected by code review rather than
+  automated input.
+- Panic unwinding is checked on one deliberate frame-pointer chain. It does not
+  cover a corrupted chain, an optimized-out frame, or a stack that crosses an
+  unmapped page.
+- The NMI test verifies delivery and return on one target CPU. It does not test
+  nested NMIs, an NMI during a lock hold, or actual hang detection/reset.
+- Migration is tested with four tasks and a short busy window. It does not cover
+  long-running fairness, repeated migration of one task, or migration under a
+  full task table.
+- Failure injection covers PMM allocation, VMM mapping, and heap growth only.
+- The stress test is bounded (40 iterations per worker) so it finishes under
+  TCG; it is not a long soak or a fuzzer.
 
 ## Implementation status
 
 | Feature | Status | Notes |
 | --- | --- | --- |
 | Host test harness | **IMPLEMENTED** | Harness, Limine marker, and pure FAT/tar/VFS and network tests; twenty-six tests total. |
-| QEMU selftest | **IMPLEMENTED** | Checks M1c-M19 behavior, AP scheduling, IPIs, per-CPU timers, ACPI/IOAPIC delivery, concurrent allocation, TLB hardening, timekeeping, join, priorities, ring 3, address-space isolation, user copies, general ELF loading, W^X/NX, argv/envp, process lifecycle, PCI/virtio-blk, FAT/VFS, initramfs, virtio-net, ARP/ICMP/UDP/DNS, and `int3`. |
+| QEMU selftest | **IMPLEMENTED** | Checks M1c-M20 behavior, AP scheduling, IPIs, per-CPU timers, ACPI/IOAPIC delivery, concurrent allocation, TLB hardening, timekeeping, join, priorities, ring 3, address-space isolation, user copies, general ELF loading, W^X/NX, argv/envp, process lifecycle, PCI/virtio-blk, FAT/VFS, initramfs, virtio-net, ARP/ICMP/UDP/DNS, shell, failure injection, NMI delivery, migration, mixed stress, and `int3`. |
 | QEMU fault test | **IMPLEMENTED** | Verifies #PF and CR2 with APs online. |
 | QEMU fallback boot test | **IMPLEMENTED** | `force_pit` image reaches the PIT timer path and idle transition. |
-| Log-marker assertions | **IMPLEMENTED** | Marker list plus dynamic `smp: cpus=<N>` and M11-M19 test results. |
+| QEMU panic test | **IMPLEMENTED** | Verifies the frame-pointer stack walk, per-CPU dump, and panic exit. |
+| Log-marker assertions | **IMPLEMENTED** | Marker list plus dynamic `smp: cpus=<N>` and M11-M20 test results. |
 | Dynamic SMP assertion | **IMPLEMENTED** | Derived from `ZIG_KERNEL_SMP`; verified with 1, 2, and 4 CPUs. |
 | AP exception/FPU test | **IMPLEMENTED** | `int3` on CPU 1 with XMM5 preservation. |
 | TLB-shootdown test | **IMPLEMENTED** | Counter check, IRQ-off target, and concurrent shootdowns. |
@@ -654,8 +766,12 @@ commit. Earlier M10-M13 validation remains in
 | argv/envp test | **IMPLEMENTED** | The fixture prints the received `argv`/`envp` and exits 42. |
 | Process lifecycle test | **IMPLEMENTED** | Concurrent spawn/wait, timeout and retry, generations, reaping, and empty table. |
 | Process reclaim test | **IMPLEMENTED** | Address-space and free-page counts match after the run. |
-| AP NMI test | **PLANNED** | NMI is not tested. |
-| Allocator failure-path test | **PLANNED** | No PMM-exhaustion or mapping-failure test. |
+| Serial shell test | **IMPLEMENTED** | Scripted `execute()` calls cover all eight commands. |
+| Panic diagnostics test | **IMPLEMENTED** | Dedicated image verifies the stack walk and per-CPU dump. |
+| AP NMI test | **IMPLEMENTED** | LAPIC NMI to another CPU; counter observed and the target keeps ticking; skipped on one CPU. |
+| Allocator failure-path test | **IMPLEMENTED** | PMM exhaustion, VMM map failure, and heap growth failure return errors without leaks. |
+| Ready-task migration test | **IMPLEMENTED** | Four migratable tasks run on more than one CPU with no lost wakeup; skipped on one CPU. |
+| Mixed stress test | **IMPLEMENTED** | Heap, map/unmap shootdowns, timers, sleeps, and user processes with balanced page counts. |
 
 ## Related documentation
 
