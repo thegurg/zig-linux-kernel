@@ -835,7 +835,7 @@ selftest: checking M20 robustness and observability
 m20: shell script begin
 commands: help ps mem cpus time pci mounts net
 shell: help commands=8
-shell: mem total_pages=49759 free_pages=49710 used_pages=49 heap_mapped=65536 ...
+shell: mem total_pages=49823 free_pages=49774 used_pages=49 heap_mapped=65536 ...
 shell: cpus online=4 mask=0xf
 shell: time source=tsc ns=... ticks=... hz=100 tsc_hz=... synced=4
 shell: pci devices=8
@@ -843,10 +843,10 @@ shell: mounts count=2
 shell: net configured=1 mac=52:54:00:12:34:56 ip=10.0.2.15 gateway=10.0.2.2 dns=10.0.2.3
 shell: ps tasks=8
 shell: script done
-m20: failure injection pmm=ok vmm=ok heap=ok free_pages=49759 heap_mapped=65536->131072
-m20: nmi target=1 count=1 total=1 rip=0xffffffff80048c22 ticks=107->108
-m20: migration workers=4 observed_cpus=3 migrations=4 mask=0xe
-m20: stress workers=4 user=1 errors=0 tlb=160 free_pages=49739->49739
+m20: failure injection pmm=ok vmm=ok heap=ok free_pages=49774 heap_mapped=65536->131072
+m20: nmi target=1 count=1 total=1 rip=0xffffffff80048a32 ticks=106->107
+m20: migration workers=4 observed_cpus=3 migrations=2 mask=0xb
+m20: stress workers=4 user=1 errors=0 tlb=160 free_pages=49754->49754
 selftest: M20 checks passed
 ```
 

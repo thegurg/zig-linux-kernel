@@ -6,6 +6,7 @@
 #   tools/run.sh <kernel.elf> --test         headless smoke test, exit code = verdict
 #   tools/run.sh <kernel.elf> --test-fault   headless fault test, expects a handled #PF
 #   tools/run.sh <kernel.elf> --test-boot    headless boot test, checks the fallback timer
+#   tools/run.sh <kernel.elf> --test-panic   headless panic test, expects a stack/per-CPU dump
 #
 # The ESP is exposed to QEMU as a synthesized FAT (vvfat) drive backed by a
 # directory, so no root, loop devices, mtools or ISO tooling are required. M18

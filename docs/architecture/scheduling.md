@@ -379,8 +379,9 @@ the CPU in `CreateOptions.cpu`, but an idle CPU may take it while it is `ready`:
 
 This is work stealing, not a periodic load balancer. Running tasks are never
 migrated, and there is no per-CPU load metric. The M20 test creates four
-migratable tasks on CPU 0, keeps CPU 0 from consuming them for a short window,
-and verifies that they ran on more than one CPU and still all completed.
+migratable tasks on CPU 0, holds CPU 0 with interrupts disabled until the first
+steal is observed, and verifies that they ran on more than one CPU and still all
+completed.
 
 ### Sleep
 

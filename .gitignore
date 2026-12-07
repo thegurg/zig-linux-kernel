@@ -2,6 +2,8 @@
 zig-out/
 *.o
 *.elf
+__pycache__/
+*.pyc
 # The M16/M17 smoke tests embed these fixtures, so they are part of the source
 # tree.
 !src/user/demo.elf

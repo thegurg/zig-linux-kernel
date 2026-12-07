@@ -2742,10 +2742,17 @@ fn selftestM20Migration() bool {
     // Keep the new tasks ready on CPU 0 while the idle CPUs tick. Interrupts
     // are disabled on this CPU so it cannot preempt the loop and consume the
     // tasks itself; the other CPUs still receive their timer interrupts.
+    //
+    // Do not use time.nowNs() here: on the PIT/tick clocksource it only
+    // advances when CPU 0 takes timer interrupts, which are disabled. Wait for
+    // the first observed steal instead, and bound the wait with a pause count
+    // so a broken migration path fails instead of hanging. Stopping after the
+    // first steal also leaves at least one task for CPU 0, which keeps the
+    // check meaningful on a two-CPU system.
     const flags = sync.irqSave();
     asm volatile ("cli" ::: .{ .memory = true });
-    const spin_until = time.nowNs() + 250_000_000;
-    while (time.nowNs() < spin_until) {
+    var spins: u64 = 0;
+    while (sched.migrationCount() == before and spins < 100_000_000) : (spins += 1) {
         asm volatile ("pause" ::: .{ .memory = true });
     }
     sync.irqRestore(flags);

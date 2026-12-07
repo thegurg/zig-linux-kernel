@@ -125,9 +125,12 @@ Tasks still start pinned to the CPU chosen at creation. M20 adds an explicit
   get a turn.
 
 The M20 test creates four migratable tasks on CPU 0 while the other CPUs are
-idle, keeps CPU 0 from consuming them for a short window, then verifies that the
-tasks ran on more than one CPU and that every task still completed (no lost
-wakeup). Single-CPU runs print `m20: migration skipped cpus=1`.
+idle, disables CPU 0 interrupts until the first steal is observed, then verifies
+that the tasks ran on more than one CPU and that every task still completed (no
+lost wakeup). The wait is bounded by a pause count rather than the tick clock,
+because the tick clocksource does not advance while CPU 0 has interrupts
+disabled; stopping at the first steal also leaves a task for CPU 0 on a two-CPU
+system. Single-CPU runs print `m20: migration skipped cpus=1`.
 
 Migration is **PARTIAL**: it is work-stealing on the idle path, not a full load
 balancer. There is no periodic rebalancing, no per-CPU load metric, and no
