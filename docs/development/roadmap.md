@@ -4,7 +4,7 @@
 in this document is implemented unless it is also described as implemented in
 the architecture documents.
 
-**Current status:** M0-M20 are complete and validated through the QEMU test
+**Current status:** M0-M21 are complete and validated through the QEMU test
 flow. Later work is recorded separately at the end of this document.
 
 ## Pre-M11 bugfix pass (complete)
@@ -874,9 +874,89 @@ rather than a long soak. These are recorded in
 [technical debt](../development/technical-debt.md) and in the
 [diagnostics page](../architecture/diagnostics.md).
 
+## M21: process-facing syscalls and Zig userland (complete)
+
+### Goal
+
+Turn the M16 test ABI into a small process-facing interface and prove it from a
+real ring-3 program written in Zig.
+
+### Scope
+
+1. **Shared ABI** — one header for syscall numbers, flags, errors, `Stat`, and
+   the user heap/mmap layout, imported by both the kernel and userland.
+2. **File descriptors** — per-task table over the VFS and console, with
+   `open`, `read`, `write`, `close`, `fstat`, `stat`, and `lseek`.
+3. **User memory** — a growable `brk` heap and anonymous private `mmap`.
+4. **Write contract** — optional VFS backend write path; read-only mounts must
+   return `EROFS` rather than discard data.
+5. **Zig userland** — a freestanding Zig test program linked at a fixed
+   low-half address, embedded in the kernel, spawned through the M17 process
+   model, and validated by a new selftest.
+
+### Tests
+
+- A ring-3 program opens and reads an existing FAT file, checks its size with
+  `fstat`, seeks and re-reads, closes it, and observes `EBADF` afterwards.
+- `stat` resolves a nested path without an open descriptor.
+- `brk` grows by two pages; the new pages are zero-filled and writable.
+- Anonymous `mmap` returns a page-aligned address above the mapping base, with
+  zero-filled, writable pages.
+- A write-mode `open` returns `EROFS`; a missing path returns `ENOENT`.
+- The process exits 0, is reaped, and leaves the process table empty.
+- The existing M0-M21 tests still pass.
+
+### Results
+
+M21 landed with a real Zig userland image rather than another assembly fixture.
+
+- [`src/user_abi.zig`](../../src/user_abi.zig) defines syscalls 1-13, the
+  `EBADSYS`/`ENOENT`/`EBADF`/`EROFS` family, `open`/`seek`/`prot`/`map` flags,
+  the 16-byte `Stat`, `max_fds = 16`, and the 64 MiB heap and 512 MiB anonymous
+  windows. It has no kernel imports.
+- [`src/fd.zig`](../../src/fd.zig) adds a fixed 16-slot table stored directly in
+  `sched.Task`. Descriptors 0-2 are console input/output; `open` uses the lowest
+  free slot at or above 3. Each descriptor owns its offset. The table is reset
+  in `finishTaskLocked`.
+- [`src/syscall.zig`](../../src/syscall.zig) implements the dispatcher. User
+  pointers are copied through the VMM in 256-byte chunks, `brk` maps zero-filled
+  `RW+NX` pages, and `mmap` supports anonymous private mappings with optional
+  `MAP_FIXED`. Write-mode `open` flags return `EROFS`.
+- [`src/fs/vfs.zig`](../../src/fs/vfs.zig) adds an optional `write_fn` and a
+  `File.writable()`/`File.write()` pair. FAT and tar leave the hook null.
+- [`src/user/m21.zig`](../../src/user/m21.zig),
+  [`src/user/m21_start.S`](../../src/user/m21_start.S), and
+  [`src/user/m21.ld`](../../src/user/m21.ld) build the Zig fixture.
+  [`tools/build-user.sh`](../../tools/build-user.sh) compiles it with
+  `zig build-obj -target x86_64-freestanding`, passes `user_abi.zig` as a module,
+  and links it with the host `as`/`ld`.
+- [`src/main.zig`](../../src/main.zig) adds `selftestM21`, and
+  [`tools/run.sh`](../../tools/run.sh) asserts the `m21:` markers.
+
+The default KVM run logged:
+
+```text
+selftest: checking M21 file descriptors and user memory
+m21: user start
+m21: user fd ok
+m21: user stat ok
+m21: user brk ok
+m21: user mmap ok
+m21: user checks passed
+m21: user status=0 reap=reaped pid=1
+selftest: M21 checks passed
+```
+
+Limitations carried forward: the VFS is still read-only, so `open` with any
+write flag returns `EROFS`; there are no directory streams, permissions,
+`fork`/`exec`, `munmap`, `mprotect`, file-backed `mmap`, console input, or
+signals. The Zig program is a test image, not a libc. These are recorded in
+[technical debt](../development/technical-debt.md) and in the
+[userland page](../architecture/userland.md).
+
 ## Later work
 
-The following items remain deferred beyond M20. They are ordered by
+The following items remain deferred beyond M21. They are ordered by
 dependency, not by priority.
 
 | Item | Status | Notes |
@@ -887,6 +967,12 @@ dependency, not by priority.
 | Per-CPU heap arenas | **PLANNED** | One global lock serializes all allocations. |
 | PCID/generation TLB fast path | **PLANNED** | Shootdowns currently use global mailboxes. |
 | More than 8 CPUs | **PLANNED** | `max_cpus = 8`; GDT/TSS layout must change. |
+| Writable RAM filesystem root | **PLANNED** | M22: mount a writable in-memory filesystem at `/` and keep FAT as a read-only volume. |
+| Directory streams and permissions | **PLANNED** | `getdents`, `chdir`, and mode bits are not implemented. |
+| `fork`/`exec`, pipes, signals | **PLANNED** | Descriptors are not inherited and there is no job control. |
+| `munmap`, `mprotect`, file-backed `mmap` | **PLANNED** | Current `mmap` is anonymous-private only. |
+| Console input and a user shell | **PLANNED** | fd 0 returns EOF; the shell is still in-kernel. |
+| Linux ABI compatibility subset | **PLANNED** | Optional later path to run static musl/busybox binaries. |
 
 ## Milestone history
 
@@ -916,6 +1002,7 @@ dependency, not by priority.
 | M18 | **IMPLEMENTED** | Legacy PCI enumeration, virtio-blk polling, block layer, VFS, FAT16/FAT32, initramfs, generated fixtures. |
 | M19 | **IMPLEMENTED** | Legacy virtio-net polling, Ethernet/ARP/IPv4/ICMP/UDP, loopback, fixed UDP sockets, DNS client and deterministic stub. |
 | M20 | **IMPLEMENTED** | Serial shell, panic unwinding and per-CPU dump, cross-CPU NMI watchdog, opt-in ready-task migration, PMM/VMM/heap failure injection, mixed stress, panic-test image. |
+| M21 | **IMPLEMENTED** | Per-task file descriptors over the VFS, `fstat`/`stat`/`lseek`, growable `brk`, anonymous `mmap`, shared ring-3 ABI, and a freestanding Zig userland fixture. |
 
 ## Related documentation
 

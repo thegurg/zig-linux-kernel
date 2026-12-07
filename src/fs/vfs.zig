@@ -24,6 +24,9 @@ pub const Backend = struct {
     context: *anyopaque,
     open_fn: *const fn (context: *anyopaque, path: []const u8) ?Entry,
     read_fn: *const fn (context: *anyopaque, entry: Entry, offset: u64, buffer: []u8) usize,
+    /// Optional write path. Read-only backends leave this null; the file
+    /// descriptor layer reports `EROFS` instead of silently dropping data.
+    write_fn: ?*const fn (context: *anyopaque, entry: Entry, offset: u64, buffer: []const u8) usize = null,
 };
 
 pub const File = struct {
@@ -45,6 +48,22 @@ pub const File = struct {
         if (@as(u64, buffer.len) < self.entry.size) return null;
         const bytes = self.read(buffer[0..@intCast(self.entry.size)]);
         if (@as(u64, bytes) != self.entry.size) return null;
+        return bytes;
+    }
+
+    /// True when the backend provides a write path.
+    pub fn writable(self: *const File) bool {
+        return self.backend.write_fn != null;
+    }
+
+    /// Write at the current offset. Read-only backends return zero bytes; the
+    /// caller checks `writable` first so it can report a precise error.
+    pub fn write(self: *File, buffer: []const u8) usize {
+        const write_fn = self.backend.write_fn orelse return 0;
+        if (buffer.len == 0) return 0;
+        const bytes = write_fn(self.backend.context, self.entry, self.offset, buffer);
+        self.offset += bytes;
+        if (self.offset > self.entry.size) self.entry.size = self.offset;
         return bytes;
     }
 };

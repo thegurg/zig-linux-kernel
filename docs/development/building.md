@@ -150,14 +150,15 @@ bash -n tools/run.sh
 python3 -m py_compile tools/mkdisk.py tools/mkinitramfs.py tools/dns_stub.py tools/genfont.py
 ```
 
-All were part of the M20 validation and passed. Running `zig fmt` on
+All were part of the M21 validation and passed. Running `zig fmt` on
 `build.zig`, `src`, and `tools` keeps the Zig sources formatted; `git diff
 --check` catches trailing whitespace and conflict markers.
 
-The test images embed `src/user/demo.elf` (M16) and `src/user/proc.elf` (M17).
-Both files are checked in, so a normal build does not need binutils. After
-editing `src/user/demo.S`/`demo.ld` or `src/user/proc.S`/`proc.ld`, regenerate
-them with:
+The test images embed `src/user/demo.elf` (M16), `src/user/proc.elf` (M17), and
+`src/user/m21.elf` (M21). The first two are assembly fixtures; the third is
+built from `src/user/m21.zig` with the pinned Zig toolchain. All three ELFs are
+checked in, so a normal build does not need binutils. After editing a `.S`,
+`.ld`, or the Zig source, regenerate the fixtures with:
 
 ```bash
 tools/build-user.sh

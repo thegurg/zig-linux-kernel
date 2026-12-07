@@ -3,28 +3,41 @@
 //! User code enters through the DPL3 gate for `int 0x80`. `isr_common` has
 //! already saved all general-purpose registers, so this module reads and writes
 //! the saved frame directly. Arguments follow the Linux x86_64 convention:
-//! RAX = syscall number, RDI/RSI/RDX/R10 = arguments, RAX = result.
+//! RAX = syscall number, RDI/RSI/RDX/R10/R8/R9 = arguments, RAX = result.
 //!
-//! Numbers and error values are deliberately tiny and project-local. They are
-//! part of the M16 test ABI only; M17 may replace them with a process-facing
-//! interface.
+//! M21 turns the M16 test ABI into a small process-facing interface: file
+//! descriptors over the VFS, `brk`, and anonymous `mmap`. All user pointers are
+//! copied through the VMM, and all failures are returned as negative values
+//! from `user_abi.zig`.
 
+const std = @import("std");
+const abi = @import("user_abi.zig");
 const console = @import("console.zig");
+const pmm = @import("memory/pmm.zig");
 const sched = @import("sched.zig");
 const vmm = @import("memory/vmm.zig");
+const vfs = @import("fs/vfs.zig");
 
 pub const vector: u8 = 128;
 
-pub const sys_write: u64 = 1;
-pub const sys_exit: u64 = 2;
-pub const sys_yield: u64 = 3;
-pub const sys_sleep_ms: u64 = 4;
-pub const sys_getpid: u64 = 5;
+pub const sys_write = abi.sys_write;
+pub const sys_exit = abi.sys_exit;
+pub const sys_yield = abi.sys_yield;
+pub const sys_sleep_ms = abi.sys_sleep_ms;
+pub const sys_getpid = abi.sys_getpid;
+pub const sys_open = abi.sys_open;
+pub const sys_read = abi.sys_read;
+pub const sys_close = abi.sys_close;
+pub const sys_fstat = abi.sys_fstat;
+pub const sys_lseek = abi.sys_lseek;
+pub const sys_brk = abi.sys_brk;
+pub const sys_mmap = abi.sys_mmap;
+pub const sys_stat = abi.sys_stat;
 
-pub const ebadsys: i64 = -1;
-pub const ebadf: i64 = -9;
-pub const efault: i64 = -14;
-pub const enosys: i64 = -38;
+pub const ebadsys = abi.error_badsys;
+pub const ebadf = abi.error_badf;
+pub const efault = abi.error_fault;
+pub const enosys = abi.error_nosys;
 
 /// Saved register frame produced by `isr_common`. Keep the order and offsets in
 /// sync with src/arch/x86_64/interrupts.S.
@@ -59,46 +72,279 @@ pub fn dispatch(saved_rsp: u64) u64 {
     const regs: *SavedRegisters = @ptrFromInt(saved_rsp);
     const number = regs.rax;
 
-    if (number == sys_write) {
-        regs.rax = @bitCast(handleWrite(regs));
-        return saved_rsp;
+    switch (number) {
+        abi.sys_write => regs.rax = @bitCast(handleWrite(regs)),
+        abi.sys_exit => {
+            const status: i32 = @bitCast(@as(u32, @truncate(regs.rdi)));
+            return sched.exitUser(saved_rsp, status);
+        },
+        abi.sys_yield => {
+            regs.rax = 0;
+            return sched.yieldCurrent(saved_rsp);
+        },
+        abi.sys_sleep_ms => {
+            regs.rax = 0;
+            return sched.sleepMsCurrent(saved_rsp, regs.rdi);
+        },
+        abi.sys_getpid => regs.rax = sched.currentId(),
+        abi.sys_open => regs.rax = @bitCast(handleOpen(regs)),
+        abi.sys_read => regs.rax = @bitCast(handleRead(regs)),
+        abi.sys_close => regs.rax = @bitCast(handleClose(regs)),
+        abi.sys_fstat => regs.rax = @bitCast(handleFstat(regs)),
+        abi.sys_lseek => regs.rax = @bitCast(handleLseek(regs)),
+        abi.sys_brk => regs.rax = @bitCast(handleBrk(regs)),
+        abi.sys_mmap => regs.rax = @bitCast(handleMmap(regs)),
+        abi.sys_stat => regs.rax = @bitCast(handleStat(regs)),
+        else => regs.rax = @bitCast(enosys),
     }
-    if (number == sys_exit) {
-        const status: i32 = @bitCast(@as(u32, @truncate(regs.rdi)));
-        return sched.exitUser(saved_rsp, status);
-    }
-    if (number == sys_yield) {
-        regs.rax = 0;
-        return sched.yieldCurrent(saved_rsp);
-    }
-    if (number == sys_sleep_ms) {
-        regs.rax = 0;
-        return sched.sleepMsCurrent(saved_rsp, regs.rdi);
-    }
-    if (number == sys_getpid) {
-        regs.rax = sched.currentId();
-        return saved_rsp;
-    }
-
-    regs.rax = @bitCast(enosys);
     return saved_rsp;
 }
 
-fn handleWrite(regs: *SavedRegisters) i64 {
-    const fd = regs.rdi;
-    if (fd != 1 and fd != 2) return ebadf;
+fn currentUserTask() ?*sched.Task {
+    const task = sched.currentTask() orelse return null;
+    if (!task.is_user) return null;
+    return task;
+}
 
-    const length = regs.rdx;
-    if (length == 0) return 0;
-    const count: usize = @intCast(length);
+fn handleWrite(regs: *SavedRegisters) i64 {
+    const task = currentUserTask() orelse return abi.error_inval;
+    if (regs.rdi >= abi.max_fds) return abi.error_badf;
+    const fd: u32 = @intCast(regs.rdi);
+
+    const count: usize = @intCast(regs.rdx);
+    if (count == 0) return 0;
 
     var copied: usize = 0;
     var buffer: [256]u8 = undefined;
     while (copied < count) {
         const chunk = @min(buffer.len, count - copied);
-        vmm.copyFromUser(buffer[0..chunk], regs.rsi +% @as(u64, @intCast(copied))) catch return efault;
-        console.write(buffer[0..chunk]);
-        copied += chunk;
+        vmm.copyFromUser(buffer[0..chunk], regs.rsi +% @as(u64, @intCast(copied))) catch {
+            return if (copied == 0) abi.error_fault else @intCast(copied);
+        };
+        const written = task.fd_table.write(fd, buffer[0..chunk]);
+        if (written < 0) return if (copied == 0) written else @intCast(copied);
+        const bytes: usize = @intCast(written);
+        copied += bytes;
+        if (bytes < chunk) break;
     }
-    return @intCast(count);
+    return @intCast(copied);
+}
+
+fn handleRead(regs: *SavedRegisters) i64 {
+    const task = currentUserTask() orelse return abi.error_inval;
+    if (regs.rdi >= abi.max_fds) return abi.error_badf;
+    const fd: u32 = @intCast(regs.rdi);
+
+    const count: usize = @intCast(regs.rdx);
+    if (count == 0) return 0;
+
+    var copied: usize = 0;
+    var buffer: [256]u8 = undefined;
+    while (copied < count) {
+        const chunk = @min(buffer.len, count - copied);
+        const got = task.fd_table.read(fd, buffer[0..chunk]);
+        if (got < 0) return if (copied == 0) got else @intCast(copied);
+        if (got == 0) break;
+        const bytes: usize = @intCast(got);
+        vmm.copyToUser(regs.rsi +% @as(u64, @intCast(copied)), buffer[0..bytes]) catch {
+            return if (copied == 0) abi.error_fault else @intCast(copied);
+        };
+        copied += bytes;
+        if (bytes < chunk) break;
+    }
+    return @intCast(copied);
+}
+
+fn handleOpen(regs: *SavedRegisters) i64 {
+    const task = currentUserTask() orelse return abi.error_inval;
+
+    var path_buffer: [abi.max_path]u8 = undefined;
+    const path = copyPath(regs.rdi, &path_buffer) catch |err| return switch (err) {
+        error.Fault => abi.error_fault,
+        error.TooLong => abi.error_nametoolong,
+        error.Invalid => abi.error_inval,
+    };
+
+    const flags: u32 = @truncate(regs.rsi);
+    if ((flags & (abi.open_write_only | abi.open_read_write | abi.open_create | abi.open_truncate | abi.open_append)) != 0) {
+        return abi.error_rofs;
+    }
+
+    const file = vfs.open(path) orelse return abi.error_noent;
+    const fd = task.fd_table.openFile(file, flags) orelse return abi.error_mfile;
+    return @intCast(fd);
+}
+
+fn handleClose(regs: *SavedRegisters) i64 {
+    const task = currentUserTask() orelse return abi.error_inval;
+    if (regs.rdi >= abi.max_fds) return abi.error_badf;
+    if (!task.fd_table.close(@intCast(regs.rdi))) return abi.error_badf;
+    return 0;
+}
+
+fn handleFstat(regs: *SavedRegisters) i64 {
+    const task = currentUserTask() orelse return abi.error_inval;
+    if (regs.rdi >= abi.max_fds) return abi.error_badf;
+    const slot = task.fd_table.get(@intCast(regs.rdi)) orelse return abi.error_badf;
+
+    var stat = abi.Stat{ .size = 0, .kind = 0, .pad = 0 };
+    switch (slot.kind) {
+        .file => {
+            const file = if (slot.file) |value| value else return abi.error_badf;
+            stat.size = file.entry.size;
+            stat.kind = abi.stat_kind_file;
+        },
+        .console_in, .console_out => stat.kind = abi.stat_kind_console,
+        .unused => return abi.error_badf,
+    }
+
+    vmm.copyToUser(regs.rsi, std.mem.asBytes(&stat)) catch return abi.error_fault;
+    return 0;
+}
+
+fn handleStat(regs: *SavedRegisters) i64 {
+    var path_buffer: [abi.max_path]u8 = undefined;
+    const path = copyPath(regs.rdi, &path_buffer) catch |err| return switch (err) {
+        error.Fault => abi.error_fault,
+        error.TooLong => abi.error_nametoolong,
+        error.Invalid => abi.error_inval,
+    };
+
+    const file = vfs.open(path) orelse return abi.error_noent;
+    const stat = abi.Stat{ .size = file.entry.size, .kind = abi.stat_kind_file, .pad = 0 };
+    vmm.copyToUser(regs.rsi, std.mem.asBytes(&stat)) catch return abi.error_fault;
+    return 0;
+}
+
+fn handleLseek(regs: *SavedRegisters) i64 {
+    const task = currentUserTask() orelse return abi.error_inval;
+    if (regs.rdi >= abi.max_fds) return abi.error_badf;
+    const slot = task.fd_table.get(@intCast(regs.rdi)) orelse return abi.error_badf;
+    const file = if (slot.file) |*value| value else return abi.error_inval;
+
+    const offset: i64 = @bitCast(regs.rsi);
+    const base: i64 = switch (@as(u32, @truncate(regs.rdx))) {
+        abi.seek_set => 0,
+        abi.seek_cur => @intCast(file.offset),
+        abi.seek_end => @intCast(file.entry.size),
+        else => return abi.error_inval,
+    };
+
+    const result = std.math.add(i64, base, offset) catch return abi.error_inval;
+    if (result < 0) return abi.error_inval;
+    file.offset = @intCast(result);
+    return result;
+}
+
+fn handleBrk(regs: *SavedRegisters) i64 {
+    const task = currentUserTask() orelse return abi.error_inval;
+    const requested = regs.rdi;
+    if (requested == 0) return @intCast(task.brk_current);
+    if (requested < task.brk_base or requested > task.brk_limit) return abi.error_nomem;
+
+    const old_end = std.mem.alignForward(u64, task.brk_current, vmm.page_size);
+    const new_end = std.mem.alignForward(u64, requested, vmm.page_size);
+    if (new_end > old_end) {
+        if (!mapRange(task, old_end, new_end, true)) return abi.error_nomem;
+    }
+
+    task.brk_current = requested;
+    return @intCast(requested);
+}
+
+fn handleMmap(regs: *SavedRegisters) i64 {
+    const task = currentUserTask() orelse return abi.error_inval;
+    const requested_address = regs.rdi;
+    const length = regs.rsi;
+    if (length == 0) return abi.error_inval;
+
+    const flags: u32 = @truncate(regs.r10);
+    if ((flags & abi.map_anonymous) == 0) return abi.error_nosys;
+    if ((flags & abi.map_private) == 0) return abi.error_inval;
+
+    // Bound the request before aligning it so a huge user length cannot
+    // overflow `alignForward` and panic the kernel.
+    if (length > abi.mmap_size) return abi.error_nomem;
+
+    const aligned_length = std.mem.alignForward(u64, length, vmm.page_size);
+    if (aligned_length == 0 or aligned_length > abi.mmap_size) return abi.error_nomem;
+
+    var base: u64 = undefined;
+    if (requested_address == 0) {
+        base = std.mem.alignForward(u64, task.mmap_current, vmm.page_size);
+        const end = std.math.add(u64, base, aligned_length) catch return abi.error_nomem;
+        if (base < task.mmap_current or end > task.mmap_limit) return abi.error_nomem;
+        task.mmap_current = end;
+    } else {
+        if ((flags & abi.map_fixed) == 0) return abi.error_inval;
+        if (requested_address % vmm.page_size != 0) return abi.error_inval;
+        base = requested_address;
+        const end = std.math.add(u64, base, aligned_length) catch return abi.error_inval;
+        if (base < abi.mmap_base or end > task.mmap_limit) return abi.error_inval;
+    }
+
+    if (!mapRange(task, base, base + aligned_length, false)) {
+        if (requested_address == 0) task.mmap_current = base;
+        return abi.error_nomem;
+    }
+    return @intCast(base);
+}
+
+const PathError = error{ Fault, TooLong, Invalid };
+
+fn copyPath(pointer: u64, buffer: *[abi.max_path]u8) PathError![]const u8 {
+    var index: usize = 0;
+    while (index < buffer.len) : (index += 1) {
+        var byte: [1]u8 = undefined;
+        vmm.copyFromUser(&byte, pointer +% @as(u64, @intCast(index))) catch return error.Fault;
+        if (byte[0] == 0) {
+            if (index == 0) return error.Invalid;
+            return buffer[0..index];
+        }
+        buffer[index] = byte[0];
+    }
+    return error.TooLong;
+}
+
+/// Map a zero-filled user range. `allow_existing` is used by `brk`, where the
+/// page containing the old break may already be mapped; `mmap` requires every
+/// page to be fresh so a collision fails instead of overwriting a mapping.
+fn mapRange(task: *sched.Task, start: u64, end: u64, allow_existing: bool) bool {
+    const first = std.mem.alignBackward(u64, start, vmm.page_size);
+    const last = std.mem.alignForward(u64, end, vmm.page_size);
+
+    if (!allow_existing) {
+        var check = first;
+        while (check < last) : (check += vmm.page_size) {
+            if (vmm.translateIn(task.pml4_phys, check) != null) return false;
+        }
+    }
+
+    var virt = first;
+    while (virt < last) : (virt += vmm.page_size) {
+        if (allow_existing and vmm.translateIn(task.pml4_phys, virt) != null) continue;
+
+        const phys = pmm.allocPage() orelse {
+            unmapRange(first, virt);
+            return false;
+        };
+        const page: [*]u8 = @ptrFromInt(vmm.hhdmOffset() + phys);
+        @memset(page[0..@intCast(vmm.page_size)], 0);
+
+        if (!vmm.mapUserPageFlags(task.pml4_phys, virt, phys, vmm.user_rw_nx)) {
+            _ = pmm.freePage(phys);
+            unmapRange(first, virt);
+            return false;
+        }
+    }
+    return true;
+}
+
+fn unmapRange(start: u64, end: u64) void {
+    var virt = start;
+    while (virt < end) : (virt += vmm.page_size) {
+        if (vmm.translateIn(vmm.currentPml4(), virt)) |phys| {
+            if (vmm.unmapPage(virt)) _ = pmm.freePage(phys);
+        }
+    }
 }

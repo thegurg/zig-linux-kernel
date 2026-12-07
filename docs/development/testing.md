@@ -119,8 +119,13 @@ initialization, `kmain` runs the checks in this order.
 | M20 migration | `m20: migration workers=4 observed_cpus=... migrations=... mask=0x...` | Migratable tasks are stolen by idle CPUs, run on more than one CPU, and all complete. Single-CPU runs print `m20: migration skipped cpus=1`. |
 | M20 stress | `m20: stress workers=4 user=1 errors=0 tlb=... free_pages=...->...` | Heap, map/unmap shootdowns, timers, sleeps, and user processes run together with no errors and no leaked pages. |
 | M20 result | `M20 checks passed` | The robustness/observability group completed. |
+| M21 user file descriptors | `m21: user start`, `m21: user fd ok` | The Zig userland program opens `/HELLO.TXT`, checks its `fstat` size, reads and compares the contents, seeks and re-reads, closes it, observes `EBADF`, and verifies `ENOENT` for a missing path. |
+| M21 user stat | `m21: user stat ok` | `stat("/SUB/NESTED.TXT")` reports size 20 without an open descriptor. |
+| M21 user brk | `m21: user brk ok` | `brk` grows by two pages; both pages read as zero and a written pattern reads back. |
+| M21 user mmap | `m21: user mmap ok` | Anonymous private `mmap` returns a page-aligned address, the pages are zero-filled, and writes survive a read-back. |
+| M21 result | `m21: user checks passed`, `m21: user status=0 reap=reaped pid=...`, `M21 checks passed` | The user program exits 0, is reaped, and leaves the process table empty. |
 | `int3` | `returned from int3` | Triggers a breakpoint on the BSP and proves the handler resumes. |
-| Success | `M20 checks passed` | Exits QEMU successfully after `int3` returns. |
+| Success | `M21 checks passed` | Exits QEMU successfully after `int3` returns. |
 
 The panic-test image additionally asserts `[panic] M20 panic test`,
 `panic: per-cpu dump`, `panic: stack`, at least one
@@ -342,6 +347,38 @@ The selftest mode times out after 120 seconds; the fault and panic modes after
 expected to stay idle.
 
 ## Recorded validation
+
+### M21 validation
+
+M21 validation ran the full matrix:
+
+- `zig build` (default ReleaseSafe): passed;
+- default KVM `zig build test` (`SMP=4`): passed;
+- TCG `ZIG_KERNEL_NO_KVM=1 zig build test`: passed;
+- `ZIG_KERNEL_SMP=2 zig build test`: passed;
+- `ZIG_KERNEL_SMP=1 zig build test`: passed;
+- `zig build -Doptimize=Debug test`: passed;
+- `zig fmt --check build.zig src tools`, `git diff --check`,
+  `bash -n tools/run.sh`, `bash -n tools/build-user.sh`, and the Python compile
+  checks passed.
+
+The default KVM run reported:
+
+```text
+selftest: checking M21 file descriptors and user memory
+m21: user start
+m21: user fd ok
+m21: user stat ok
+m21: user brk ok
+m21: user mmap ok
+m21: user checks passed
+m21: user status=0 reap=reaped pid=1
+selftest: M21 checks passed
+```
+
+The single-CPU run prints the M20 skip markers as before
+(`m20: nmi skipped cpus=1`, `m20: migration skipped cpus=1`) and still passes
+the M21 userland checks, because M21 does not depend on SMP.
 
 ### M20 validation
 
@@ -733,7 +770,7 @@ commit. Earlier M10-M13 validation remains in
 | Feature | Status | Notes |
 | --- | --- | --- |
 | Host test harness | **IMPLEMENTED** | Harness, Limine marker, and pure FAT/tar/VFS and network tests; twenty-six tests total. |
-| QEMU selftest | **IMPLEMENTED** | Checks M1c-M20 behavior, AP scheduling, IPIs, per-CPU timers, ACPI/IOAPIC delivery, concurrent allocation, TLB hardening, timekeeping, join, priorities, ring 3, address-space isolation, user copies, general ELF loading, W^X/NX, argv/envp, process lifecycle, PCI/virtio-blk, FAT/VFS, initramfs, virtio-net, ARP/ICMP/UDP/DNS, shell, failure injection, NMI delivery, migration, mixed stress, and `int3`. |
+| QEMU selftest | **IMPLEMENTED** | Checks M1c-M21 behavior, AP scheduling, IPIs, per-CPU timers, ACPI/IOAPIC delivery, concurrent allocation, TLB hardening, timekeeping, join, priorities, ring 3, address-space isolation, user copies, general ELF loading, W^X/NX, argv/envp, process lifecycle, PCI/virtio-blk, FAT/VFS, initramfs, virtio-net, ARP/ICMP/UDP/DNS, shell, failure injection, NMI delivery, migration, mixed stress, file descriptors, `brk`/`mmap`, a Zig userland program, and `int3`. |
 | QEMU fault test | **IMPLEMENTED** | Verifies #PF and CR2 with APs online. |
 | QEMU fallback boot test | **IMPLEMENTED** | `force_pit` image reaches the PIT timer path and idle transition. |
 | QEMU panic test | **IMPLEMENTED** | Verifies the frame-pointer stack walk, per-CPU dump, and panic exit. |

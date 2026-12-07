@@ -59,7 +59,7 @@ has_m20_migration() {
 }
 
 missing=0
-for f in "$KERNEL" "$LIMINE_BIN/BOOTX64.EFI" "$OVMF_CODE" "$OVMF_VARS_SRC" "$ROOT/src/user/proc.elf"; do
+for f in "$KERNEL" "$LIMINE_BIN/BOOTX64.EFI" "$OVMF_CODE" "$OVMF_VARS_SRC" "$ROOT/src/user/proc.elf" "$ROOT/src/user/m21.elf"; do
   if [ ! -e "$f" ]; then echo "run.sh: missing $f" >&2; missing=1; fi
 done
 [ $missing -eq 0 ] || exit 1
@@ -180,6 +180,14 @@ if [ "$MODE" != "run" ]; then
            grep -q "m19: udp loopback port=49160 bytes=21" "$WORK/serial.log" &&
            grep -q "m19: dns query name=example.com status=ok address=93.184.216.34" "$WORK/serial.log" &&
            grep -q "M20 checks passed" "$WORK/serial.log" &&
+           grep -q "M21 checks passed" "$WORK/serial.log" &&
+           grep -q "m21: user start" "$WORK/serial.log" &&
+           grep -q "m21: user fd ok" "$WORK/serial.log" &&
+           grep -q "m21: user stat ok" "$WORK/serial.log" &&
+           grep -q "m21: user brk ok" "$WORK/serial.log" &&
+           grep -q "m21: user mmap ok" "$WORK/serial.log" &&
+           grep -q "m21: user checks passed" "$WORK/serial.log" &&
+           grep -qE "m21: user status=0 reap=reaped pid=[0-9]+" "$WORK/serial.log" &&
            grep -q "shell: help commands=8" "$WORK/serial.log" &&
            grep -q "shell: mem total_pages=" "$WORK/serial.log" &&
            grep -q "shell: cpus online=" "$WORK/serial.log" &&

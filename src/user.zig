@@ -16,6 +16,7 @@ const vmm = @import("memory/vmm.zig");
 
 const demo_elf = @embedFile("user/demo.elf");
 pub const proc_elf = @embedFile("user/proc.elf");
+pub const m21_elf = @embedFile("user/m21.elf");
 
 pub const code_base: u64 = 0x0040_0000;
 pub const data_base: u64 = 0x0050_0000;

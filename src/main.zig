@@ -43,7 +43,7 @@ const diagnostics = @import("diagnostics.zig");
 const shell = @import("shell.zig");
 const watchdog = @import("watchdog.zig");
 
-pub const version = "0.20.0-m20";
+pub const version = "0.21.0-m21";
 
 const timer_hz: u32 = time.tick_hz;
 const timer_test_ticks: u64 = 30;
@@ -86,6 +86,10 @@ const m19_udp_timeout_ns: u64 = 200_000_000;
 const m19_dns_timeout_ns: u64 = 3_000_000_000;
 const m19_udp_port: u16 = 49160;
 const m19_dns_name = "example.com";
+
+const m21_wait_timeout_ms: u64 = 2_000;
+const m21_argv = [_][]const u8{ "m21", "syscalls" };
+const m21_env = [_][]const u8{"M21=1"};
 
 const m20_shell_stack_size = 16 * 1024;
 var m20_shell_stack: [m20_shell_stack_size]u8 align(16) = undefined;
@@ -712,6 +716,13 @@ export fn kmain() callconv(.c) noreturn {
             qemu.exit(qemu.EXIT_FAILURE);
         }
         serial.write("selftest: M20 checks passed\n");
+
+        serial.write("selftest: checking M21 file descriptors and user memory\n");
+        if (!selftestM21()) {
+            serial.write("selftest: M21 checks failed\n");
+            qemu.exit(qemu.EXIT_FAILURE);
+        }
+        serial.write("selftest: M21 checks passed\n");
 
         serial.write("selftest: triggering int3\n");
         asm volatile ("int3");
@@ -2914,6 +2925,40 @@ fn selftestM20Stress() bool {
     });
 
     return user_ok and errors == 0 and tlb > 0 and free_after == free_before;
+}
+
+/// M21: run a real Zig userland program that drives the file-descriptor,
+/// `brk`, and anonymous-`mmap` syscalls from ring 3. The program validates each
+/// result itself and exits 0 only when every check passed.
+fn selftestM21() bool {
+    const handle = process.spawn(user.m21_elf, .{
+        .name = "m21-user",
+        .argv = &m21_argv,
+        .envp = &m21_env,
+    }) catch |err| {
+        console.print("m21: spawn failed: {s}\n", .{@errorName(err)});
+        return false;
+    };
+
+    const result = process.wait(handle, m21_wait_timeout_ms);
+    if (result.outcome != .exited or result.status != 0) {
+        console.print("m21: user outcome={s} status={d}\n", .{
+            @tagName(result.outcome), result.status,
+        });
+        _ = process.reap(handle);
+        return false;
+    }
+
+    const reaped = process.reap(handle);
+    if (reaped.outcome != .reaped or reaped.status != 0) return false;
+
+    const stats = process.stats();
+    if (stats.slots != 0 or stats.live != 0) return false;
+
+    console.print("m21: user status=0 reap={s} pid={d}\n", .{
+        @tagName(reaped.outcome), handle.pid,
+    });
+    return true;
 }
 
 /// Verify that an unmap after the APs are running triggers a TLB shootdown that

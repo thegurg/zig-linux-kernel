@@ -20,6 +20,8 @@
 const gdt = @import("arch/x86_64/gdt.zig");
 const cpu = @import("arch/x86_64/cpu.zig");
 const lapic = @import("arch/x86_64/lapic.zig");
+const abi = @import("user_abi.zig");
+const fd = @import("fd.zig");
 const sync = @import("sync.zig");
 const time = @import("time.zig");
 const vmm = @import("memory/vmm.zig");
@@ -95,6 +97,15 @@ pub const Task = struct {
     /// the default constructors stay pinned for compatibility with the earlier
     /// milestones; M20 load balancing opts in explicitly.
     migratable: bool,
+    /// Per-task file descriptors. User tasks start with console stdin/stdout/
+    /// stderr; kernel tasks keep an empty table.
+    fd_table: fd.Table = .{},
+    /// User heap and anonymous-mapping windows, set for user tasks.
+    brk_base: u64 = 0,
+    brk_current: u64 = 0,
+    brk_limit: u64 = 0,
+    mmap_current: u64 = 0,
+    mmap_limit: u64 = 0,
 };
 
 const WaitTimeoutRequest = struct {
@@ -674,6 +685,12 @@ fn createUserLocked(
         .cpu = target_cpu,
         .is_idle = false,
         .migratable = false,
+        .fd_table = fd.Table.initStdio(),
+        .brk_base = abi.heap_base,
+        .brk_current = abi.heap_base,
+        .brk_limit = abi.heap_base + abi.heap_size,
+        .mmap_current = abi.mmap_base,
+        .mmap_limit = abi.mmap_base + abi.mmap_size,
     };
     if (index == task_count) task_count += 1;
 
@@ -871,6 +888,7 @@ fn finishTaskLocked(
     task.rsp = saved_rsp;
     task.state = .finished;
     task.exit_status = status;
+    task.fd_table.closeAll();
 
     released_root.* = detachUserAddressSpaceLocked(task);
 
@@ -1395,7 +1413,10 @@ pub fn taskStatus(id: u32) ?TaskStatus {
     return .{ .state = task.state, .exit_status = task.exit_status };
 }
 
-fn currentTask() ?*Task {
+/// The calling CPU's current task, or null before the scheduler installs one.
+/// This is a lock-free read of per-CPU state; callers must not assume the task
+/// cannot be preempted while they inspect it.
+pub fn currentTask() ?*Task {
     return cpu_state[cpu.currentIndex()].current;
 }
 
