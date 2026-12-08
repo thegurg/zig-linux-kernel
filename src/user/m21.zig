@@ -82,7 +82,7 @@ export fn main() i32 {
     print("m21: user start\n");
 
     // File descriptor path: open, fstat, read, lseek, re-read, close.
-    const fd = open("/HELLO.TXT", abi.open_read_only);
+    const fd = open("/fat/HELLO.TXT", abi.open_read_only);
     if (fd < 3) fail(2);
 
     var info: abi.Stat = undefined;
@@ -100,12 +100,12 @@ export fn main() i32 {
 
     if (close(@intCast(fd)) != 0) fail(9);
     if (read(@intCast(fd), buffer[0..]) != abi.error_badf) fail(10);
-    if (open("/NOPE.TXT", abi.open_read_only) != abi.error_noent) fail(11);
+    if (open("/fat/NOPE.TXT", abi.open_read_only) != abi.error_noent) fail(11);
     print("m21: user fd ok\n");
 
     // Path-based stat, independent of an open descriptor.
     var nested: abi.Stat = undefined;
-    if (stat("/SUB/NESTED.TXT", &nested) != 0) fail(12);
+    if (stat("/fat/SUB/NESTED.TXT", &nested) != 0) fail(12);
     if (nested.kind != abi.stat_kind_file or nested.size != 20) fail(13);
     print("m21: user stat ok\n");
 
@@ -138,9 +138,9 @@ export fn main() i32 {
     if (anon[0] != 0x5a or anon[8191] != 0xa5) fail(21);
     print("m21: user mmap ok\n");
 
-    // Read-only VFS: write-mode opens must be rejected instead of silently
-    // dropping data.
-    if (open("/HELLO.TXT", abi.open_read_write) != abi.error_rofs) fail(22);
+    // The FAT volume is read-only: write-mode opens must be rejected instead of
+    // silently dropping data.
+    if (open("/fat/HELLO.TXT", abi.open_read_write) != abi.error_rofs) fail(22);
 
     print("m21: user checks passed\n");
     return 0;

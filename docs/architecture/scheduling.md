@@ -501,8 +501,11 @@ process.
 
 `wait` does not consume the scheduler's single `join` slot. It snapshots
 `sched.taskStatus(id)` and polls at tick granularity, sleeping for one tick
-between checks. A finite timeout is measured in ticks and returns `timeout`
-without discarding the process. When the task is `finished`, `wait` copies the
+between checks. Sleeping rather than yielding matters: `wait` runs inside a
+syscall with interrupts disabled, so a busy `yield` loop would keep the CPU
+from reaching its idle task and could starve the timer that wakes the child.
+A finite timeout is measured in ticks and returns `timeout` without discarding
+the process. When the task is `finished`, `wait` copies the
 exit status into the process record and returns `exited`; later `wait` calls
 keep returning the stored status.
 

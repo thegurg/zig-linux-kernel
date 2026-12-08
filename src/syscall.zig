@@ -13,7 +13,9 @@
 const std = @import("std");
 const abi = @import("user_abi.zig");
 const console = @import("console.zig");
+const heap = @import("memory/heap.zig");
 const pmm = @import("memory/pmm.zig");
+const process = @import("process.zig");
 const sched = @import("sched.zig");
 const vmm = @import("memory/vmm.zig");
 const vfs = @import("fs/vfs.zig");
@@ -95,6 +97,11 @@ pub fn dispatch(saved_rsp: u64) u64 {
         abi.sys_brk => regs.rax = @bitCast(handleBrk(regs)),
         abi.sys_mmap => regs.rax = @bitCast(handleMmap(regs)),
         abi.sys_stat => regs.rax = @bitCast(handleStat(regs)),
+        abi.sys_getdents => regs.rax = @bitCast(handleGetdents(regs)),
+        abi.sys_mkdir => regs.rax = @bitCast(handleMkdir(regs)),
+        abi.sys_unlink => regs.rax = @bitCast(handleUnlink(regs)),
+        abi.sys_spawn => regs.rax = @bitCast(handleSpawn(regs)),
+        abi.sys_wait => regs.rax = @bitCast(handleWait(regs)),
         else => regs.rax = @bitCast(enosys),
     }
     return saved_rsp;
@@ -138,13 +145,24 @@ fn handleRead(regs: *SavedRegisters) i64 {
     const count: usize = @intCast(regs.rdx);
     if (count == 0) return 0;
 
+    const slot = task.fd_table.get(fd) orelse return abi.error_badf;
+    const is_console = slot.kind == .console_in;
+
     var copied: usize = 0;
     var buffer: [256]u8 = undefined;
     while (copied < count) {
         const chunk = @min(buffer.len, count - copied);
         const got = task.fd_table.read(fd, buffer[0..chunk]);
         if (got < 0) return if (copied == 0) got else @intCast(copied);
-        if (got == 0) break;
+        if (got == 0) {
+            // Console input blocks: sleep for one tick and poll again. File
+            // reads keep the usual short-read/EOF behaviour.
+            if (is_console and copied == 0) {
+                sched.sleepMs(10);
+                continue;
+            }
+            break;
+        }
         const bytes: usize = @intCast(got);
         vmm.copyToUser(regs.rsi +% @as(u64, @intCast(copied)), buffer[0..bytes]) catch {
             return if (copied == 0) abi.error_fault else @intCast(copied);
@@ -166,12 +184,27 @@ fn handleOpen(regs: *SavedRegisters) i64 {
     };
 
     const flags: u32 = @truncate(regs.rsi);
-    if ((flags & (abi.open_write_only | abi.open_read_write | abi.open_create | abi.open_truncate | abi.open_append)) != 0) {
-        return abi.error_rofs;
+    const wants_write = (flags & (abi.open_write_only | abi.open_read_write | abi.open_truncate | abi.open_append)) != 0;
+    const wants_create = (flags & abi.open_create) != 0;
+
+    var file = vfs.open(path);
+    if (file == null) {
+        if (!wants_create) return abi.error_noent;
+        if (!vfs.creatable(path)) return abi.error_rofs;
+        file = vfs.create(path, .file) orelse return abi.error_noent;
     }
 
-    const file = vfs.open(path) orelse return abi.error_noent;
-    const fd = task.fd_table.openFile(file, flags) orelse return abi.error_mfile;
+    var opened = file.?;
+    if (wants_write) {
+        if (opened.entry.kind == .directory) return abi.error_isdir;
+        if (!opened.writable()) return abi.error_rofs;
+        if ((flags & abi.open_truncate) != 0) {
+            if (!opened.truncate()) return abi.error_rofs;
+        }
+        if ((flags & abi.open_append) != 0) opened.offset = opened.entry.size;
+    }
+
+    const fd = task.fd_table.openFile(opened, flags) orelse return abi.error_mfile;
     return @intCast(fd);
 }
 
@@ -192,7 +225,7 @@ fn handleFstat(regs: *SavedRegisters) i64 {
         .file => {
             const file = if (slot.file) |value| value else return abi.error_badf;
             stat.size = file.entry.size;
-            stat.kind = abi.stat_kind_file;
+            stat.kind = if (file.entry.kind == .directory) abi.stat_kind_directory else abi.stat_kind_file;
         },
         .console_in, .console_out => stat.kind = abi.stat_kind_console,
         .unused => return abi.error_badf,
@@ -211,7 +244,11 @@ fn handleStat(regs: *SavedRegisters) i64 {
     };
 
     const file = vfs.open(path) orelse return abi.error_noent;
-    const stat = abi.Stat{ .size = file.entry.size, .kind = abi.stat_kind_file, .pad = 0 };
+    const stat = abi.Stat{
+        .size = file.entry.size,
+        .kind = if (file.entry.kind == .directory) abi.stat_kind_directory else abi.stat_kind_file,
+        .pad = 0,
+    };
     vmm.copyToUser(regs.rsi, std.mem.asBytes(&stat)) catch return abi.error_fault;
     return 0;
 }
@@ -234,6 +271,160 @@ fn handleLseek(regs: *SavedRegisters) i64 {
     if (result < 0) return abi.error_inval;
     file.offset = @intCast(result);
     return result;
+}
+
+fn handleGetdents(regs: *SavedRegisters) i64 {
+    const task = currentUserTask() orelse return abi.error_inval;
+    if (regs.rdi >= abi.max_fds) return abi.error_badf;
+    const slot = task.fd_table.get(@intCast(regs.rdi)) orelse return abi.error_badf;
+    const file = if (slot.file) |*value| value else return abi.error_badf;
+    if (file.entry.kind != .directory) return abi.error_notdir;
+
+    const count: usize = @intCast(regs.rdx);
+    if (count == 0) return 0;
+
+    var written: usize = 0;
+    var name_buffer: [64]u8 = undefined;
+    while (true) {
+        if (file.offset > 0xffff_ffff) break;
+        const index: u32 = @intCast(file.offset);
+        const dent = file.readdir(index, &name_buffer) orelse break;
+
+        const header = abi.Dirent{
+            .ino = @as(u64, index) + 1,
+            .kind = if (dent.kind == .directory) abi.stat_kind_directory else abi.stat_kind_file,
+            .name_len = @intCast(dent.name_len),
+        };
+        const record = header.size();
+        if (written + record > count) {
+            if (written == 0) return abi.error_inval;
+            break;
+        }
+
+        vmm.copyToUser(regs.rsi +% @as(u64, @intCast(written)), std.mem.asBytes(&header)) catch {
+            return if (written == 0) abi.error_fault else @intCast(written);
+        };
+        vmm.copyToUser(regs.rsi +% @as(u64, @intCast(written + @sizeOf(abi.Dirent))), name_buffer[0..dent.name_len]) catch {
+            return if (written == 0) abi.error_fault else @intCast(written);
+        };
+
+        written += record;
+        file.offset = @as(u64, index) + 1;
+    }
+    return @intCast(written);
+}
+
+fn handleMkdir(regs: *SavedRegisters) i64 {
+    _ = currentUserTask() orelse return abi.error_inval;
+
+    var path_buffer: [abi.max_path]u8 = undefined;
+    const path = copyPath(regs.rdi, &path_buffer) catch |err| return switch (err) {
+        error.Fault => abi.error_fault,
+        error.TooLong => abi.error_nametoolong,
+        error.Invalid => abi.error_inval,
+    };
+
+    if (vfs.exists(path)) return abi.error_exist;
+    if (!vfs.creatable(path)) return abi.error_rofs;
+    if (!vfs.mkdir(path)) return abi.error_noent;
+    return 0;
+}
+
+fn handleUnlink(regs: *SavedRegisters) i64 {
+    _ = currentUserTask() orelse return abi.error_inval;
+
+    var path_buffer: [abi.max_path]u8 = undefined;
+    const path = copyPath(regs.rdi, &path_buffer) catch |err| return switch (err) {
+        error.Fault => abi.error_fault,
+        error.TooLong => abi.error_nametoolong,
+        error.Invalid => abi.error_inval,
+    };
+
+    const file = vfs.open(path) orelse return abi.error_noent;
+    if (!vfs.removable(path)) return abi.error_rofs;
+    if (!vfs.unlink(path)) {
+        return if (file.entry.kind == .directory) abi.error_notempty else abi.error_io;
+    }
+    return 0;
+}
+
+fn handleSpawn(regs: *SavedRegisters) i64 {
+    _ = currentUserTask() orelse return abi.error_inval;
+
+    var path_buffer: [abi.max_path]u8 = undefined;
+    const path = copyPath(regs.rdi, &path_buffer) catch |err| return switch (err) {
+        error.Fault => abi.error_fault,
+        error.TooLong => abi.error_nametoolong,
+        error.Invalid => abi.error_inval,
+    };
+
+    const argc: usize = @intCast(regs.rdx);
+    if (argc == 0 or argc > abi.max_args) return abi.error_inval;
+
+    var arg_storage: [abi.max_args][abi.max_arg_len]u8 = undefined;
+    var argv: [abi.max_args][]const u8 = undefined;
+    var index: usize = 0;
+    while (index < argc) : (index += 1) {
+        var raw_pointer: [8]u8 = undefined;
+        vmm.copyFromUser(&raw_pointer, regs.rsi +% @as(u64, @intCast(index * 8))) catch return abi.error_fault;
+        const pointer = std.mem.readInt(u64, &raw_pointer, .little);
+        argv[index] = copyCString(pointer, &arg_storage[index]) catch |err| return switch (err) {
+            error.Fault => abi.error_fault,
+            error.TooLong => abi.error_2big,
+            error.Invalid => abi.error_inval,
+        };
+    }
+
+    const file = vfs.open(path) orelse return abi.error_noent;
+    if (file.entry.kind == .directory) return abi.error_isdir;
+    const size: usize = @intCast(file.entry.size);
+    if (size == 0 or size > abi.max_spawn_image) return abi.error_2big;
+
+    const image = heap.alloc(size, 16) orelse return abi.error_nomem;
+    defer heap.free(image, size);
+
+    var reader = file;
+    if (reader.readAll(image[0..size]) == null) return abi.error_io;
+
+    const handle = process.spawn(image[0..size], .{
+        .name = "user",
+        .argv = argv[0..argc],
+    }) catch |err| return switch (err) {
+        error.OutOfMemory => abi.error_nomem,
+        error.TableFull, error.TaskCreationFailed => abi.error_again,
+        error.NotInitialized => abi.error_nosys,
+        else => abi.error_noexec,
+    };
+
+    return @bitCast(encodeHandle(handle));
+}
+
+fn handleWait(regs: *SavedRegisters) i64 {
+    _ = currentUserTask() orelse return abi.error_inval;
+
+    const handle = decodeHandle(regs.rdi) orelse return abi.error_child;
+    const timeout: u64 = @min(regs.rsi, 60_000);
+    const result = process.wait(handle, timeout);
+    switch (result.outcome) {
+        .exited => {
+            const reaped = process.reap(handle);
+            if (reaped.outcome != .reaped) return abi.error_child;
+            return result.status;
+        },
+        .timeout => return abi.error_again,
+        .invalid => return abi.error_child,
+    }
+}
+
+fn encodeHandle(handle: process.Handle) u64 {
+    return (@as(u64, handle.generation) << 32) | handle.pid;
+}
+
+fn decodeHandle(raw: u64) ?process.Handle {
+    const pid: u32 = @truncate(raw);
+    const generation: u32 = @truncate(raw >> 32);
+    if (pid == 0 or generation == 0) return null;
+    return .{ .pid = pid, .generation = generation };
 }
 
 fn handleBrk(regs: *SavedRegisters) i64 {
@@ -293,6 +484,10 @@ fn handleMmap(regs: *SavedRegisters) i64 {
 const PathError = error{ Fault, TooLong, Invalid };
 
 fn copyPath(pointer: u64, buffer: *[abi.max_path]u8) PathError![]const u8 {
+    return copyCString(pointer, buffer[0..]);
+}
+
+fn copyCString(pointer: u64, buffer: []u8) PathError![]const u8 {
     var index: usize = 0;
     while (index < buffer.len) : (index += 1) {
         var byte: [1]u8 = undefined;

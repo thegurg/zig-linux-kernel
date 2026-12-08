@@ -28,7 +28,8 @@ A from-scratch x86_64 kernel written in Zig, booted by [Limine](https://github.c
 - **M19 complete:** a legacy virtio-net split-queue polling driver, Ethernet II, ARP resolution, IPv4 with checksums, ICMP echo, UDP, loopback, a fixed UDP socket table, and a DNS client. The smoke test resolves the QEMU gateway, pings it, exchanges UDP over loopback, and queries a deterministic host-side DNS stub through QEMU user networking. TCP, DHCP, MSI-X, and socket syscalls remain planned.
 - **M20 complete:** a serial shell (`help`, `ps`, `mem`, `cpus`, `time`, `pci`, `mounts`, `net`), panic diagnostics with a frame-pointer stack walk and per-CPU dump, a lock-free NMI watchdog delivered through the LAPIC, idle-CPU migration of opt-in ready tasks, test-only failure injection for PMM exhaustion, VMM map failure, and heap growth failure, and a sustained mixed stress test. NMI delivery, migration, and stress checks are skipped cleanly on a single CPU.
 - **M21 complete:** a process-facing syscall layer over the existing VFS: per-task file descriptors (`open`, `read`, `write`, `close`, `fstat`, `stat`, `lseek`), a growable `brk` heap, and anonymous private `mmap`. A checked-in freestanding Zig userland program exercises every path from ring 3, and the VFS reports `EROFS` for write-mode opens instead of dropping data.
-- **Next:** M22 (planned): a writable RAM filesystem as root and a small Zig userland (`init`, `sh`, `ls`, `cat`). See the [roadmap](docs/development/roadmap.md).
+- **M22 complete:** a writable in-memory filesystem at `/`, with FAT kept as a read-only volume at `/fat` and the tar initramfs at `/initramfs`. The VFS and syscall layer add directory streams (`getdents`), `mkdir`, `unlink`, write/truncate/append opens, and user `spawn`/`wait`. One multicall Zig image is installed as `/bin/init`, `/bin/sh`, `/bin/ls`, `/bin/cat`, and `/bin/m22test`; normal boot starts `init`, which launches an interactive serial shell.
+- **Next:** see the [roadmap](docs/development/roadmap.md) for deferred work.
 
 ## Requirements
 - Zig 0.17.0 (pinned in `.zig-version`)
@@ -43,6 +44,9 @@ zig build        # build kernel (default: ReleaseSafe)
 zig build run    # boot in QEMU (serial on stdio)
 zig build test   # host tests + QEMU smoke and fault tests
 ```
+
+A normal boot ends at a userland prompt (`$`). The shell understands `help`,
+`echo`, `exit`, `ls`, and `cat`; `init` restarts it after `exit`.
 
 Build options:
 - `-Doptimize={debug,safe,fast,small}` (default: `safe`/`ReleaseSafe`)
@@ -100,8 +104,11 @@ Build options:
   userland program and drive `open`/`read`/`lseek`/`fstat`/`stat`/`close` over the
   VFS, grow the heap with `brk`, map anonymous memory with `mmap`, verify that
   write-mode opens fail with `EROFS`, and confirm the process exits cleanly and
-  is reaped; it then triggers `int3` and must
-  return from the handler (QEMU status 33);
+  is reaped; the M22 checks then mount the writable RAM root, create/write/read/
+  stat/append/truncate/list/unlink a file under `/tmp`, confirm that `/fat` is
+  still read-only, spawn `/bin/cat` and `/bin/ls` through the userland
+  `spawn`/`wait` path, and reap the test process; it then triggers `int3` and
+  must return from the handler (QEMU status 33);
 - the fault test dereferences NULL and must report `#PF` with `CR2` before
   exiting through the failure path (QEMU status 35);
 - the fallback image boots with `force_pit` and must log the PIT timer path and
@@ -125,7 +132,7 @@ src/
   console.zig      framebuffer text console + serial mirroring
   font.zig         8x16 bitmap font
   limine.zig       Limine protocol bindings
-  main.zig         _start, kmain, panic, boot sequence, M1c-M21 smoke tests
+  main.zig         _start, kmain, panic, boot sequence, M1c-M22 smoke tests
   diagnostics.zig  panic frame-pointer stack walk and per-CPU dump
   shell.zig        serial shell commands and scripted command dispatcher
   watchdog.zig     lock-free NMI watchdog counters and LAPIC NMI delivery
@@ -134,16 +141,17 @@ src/
   memory/heap.zig  locked lazily mapped first-fit kernel heap + std.mem.Allocator
   process.zig      process table, spawn/wait/reap, exit status, generation handles
   fd.zig           per-task file descriptor table over the VFS and console
-  user_abi.zig     shared ring-3 syscall numbers, flags, errors, and Stat layout
+  user_abi.zig     shared ring-3 syscall numbers, flags, errors, Stat/Dirent layouts
   drivers/pci.zig  legacy PCI config space, enumeration, BAR decode, capabilities
   drivers/virtio_blk.zig  legacy virtio-blk split queue, polling, sector transfer
   drivers/virtio_net.zig  legacy virtio-net RX/TX queues, polling, MAC negotiation
   fs/block.zig     sector block-device interface
   fs/fat.zig       read-only FAT16/FAT32 with short and VFAT long names
-  fs/vfs.zig       fixed mount table with longest-prefix matching
+  fs/vfs.zig       fixed mount table with longest-prefix matching and write/create/readdir hooks
+  fs/ramfs.zig     writable in-memory root: files, directories, create/write/truncate/unlink/readdir
   fs/tar.zig       read-only ustar reader for the initramfs
   initramfs.zig    Limine-module discovery and archive slice
-  storage.zig      shared PCI/virtio-blk/FAT/initramfs bring-up and status
+  storage.zig      shared RAMFS/virtio-blk/FAT/initramfs bring-up and status
   network.zig      shared PCI/virtio-net bring-up and static IPv4 configuration
   net/types.zig    MAC/IPv4 address helpers
   net/ethernet.zig Ethernet II framing
@@ -167,10 +175,14 @@ src/
   user/m21.ld      multi-segment ELF layout for the M21 Zig program
   user/m21_start.S M21 entry point and C-ABI-to-int-0x80 syscall shim
   user/m21.elf     checked-in M21 Zig fixture embedded with @embedFile
+  user/m22.zig     multicall userland: init, sh, ls, cat, and the M22 test applet
+  user/m22.ld      multi-segment ELF layout for the M22 Zig program
+  user/m22_start.S M22 entry point and C-ABI-to-int-0x80 syscall shim
+  user/m22.elf     checked-in M22 Zig fixture embedded with @embedFile
   smp.zig          Limine MP bring-up, AP scheduler entry and M11-M13 SMP tests
   sync.zig         IRQ-safe and SMP-safe spinlocks, interrupt save/restore
 tools/run.sh       Build ESP (vvfat), generate M18 fixtures, and launch QEMU
-tools/build-user.sh Regenerate src/user/demo.elf, proc.elf, and the Zig m21.elf fixture
+tools/build-user.sh Regenerate demo.elf, proc.elf, and the Zig m21.elf/m22.elf fixtures
 tools/mkdisk.py    Generate the M18 FAT16 test disk (standard library only)
 tools/mkinitramfs.py  Generate the M18 ustar initramfs module
 tools/dns_stub.py     Deterministic M19 DNS responder for the smoke test

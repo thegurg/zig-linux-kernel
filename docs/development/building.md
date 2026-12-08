@@ -124,6 +124,7 @@ write to them.
 | `LIMINE_BIN` | Overrides the vendored Limine directory. |
 | `OVMF_CODE` | Overrides the OVMF code image path. |
 | `OVMF_VARS_SRC` | Overrides the OVMF vars template path. |
+| `ZIG_KERNEL_SERIAL` | Overrides the QEMU serial backend (default `stdio`; for example `unix:/tmp/zk.sock,server=on,wait=on`). |
 
 ## Exit codes
 
@@ -150,23 +151,23 @@ bash -n tools/run.sh
 python3 -m py_compile tools/mkdisk.py tools/mkinitramfs.py tools/dns_stub.py tools/genfont.py
 ```
 
-All were part of the M21 validation and passed. Running `zig fmt` on
+All were part of the M22 validation and passed. Running `zig fmt` on
 `build.zig`, `src`, and `tools` keeps the Zig sources formatted; `git diff
 --check` catches trailing whitespace and conflict markers.
 
-The test images embed `src/user/demo.elf` (M16), `src/user/proc.elf` (M17), and
-`src/user/m21.elf` (M21). The first two are assembly fixtures; the third is
-built from `src/user/m21.zig` with the pinned Zig toolchain. All three ELFs are
-checked in, so a normal build does not need binutils. After editing a `.S`,
+The test images embed `src/user/demo.elf` (M16), `src/user/proc.elf` (M17),
+`src/user/m21.elf` (M21), and `src/user/m22.elf` (M22). The first two are
+assembly fixtures; the Zig-built images use the pinned toolchain. All four ELFs
+are checked in, so a normal build does not need binutils. After editing a `.S`,
 `.ld`, or the Zig source, regenerate the fixtures with:
 
 ```bash
+export PATH=~/.local/opt/toolchain/zig-x86_64-linux-0.17.0:$PATH
 tools/build-user.sh
 ```
 
-The script uses host `as` and `ld`, prints the resulting program headers for
-both fixtures, and leaves `demo.elf` and `proc.elf` ready to commit with the
-source change.
+The script uses host `as` and `ld`, prints the resulting program headers, and
+leaves all fixtures ready to commit with the source change.
 
 ## M18 storage fixtures
 

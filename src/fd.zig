@@ -10,9 +10,20 @@
 
 const abi = @import("user_abi.zig");
 const console = @import("console.zig");
+const serial = @import("arch/x86_64/serial.zig");
 const vfs = @import("fs/vfs.zig");
 
 pub const SlotKind = enum { unused, console_in, console_out, file };
+
+fn readable(flags: u32) bool {
+    const mode = flags & 3;
+    return mode == abi.open_read_only or mode == abi.open_read_write;
+}
+
+fn writable(flags: u32) bool {
+    const mode = flags & 3;
+    return mode == abi.open_write_only or mode == abi.open_read_write;
+}
 
 pub const Slot = struct {
     kind: SlotKind = .unused,
@@ -63,21 +74,31 @@ pub const Table = struct {
     }
 
     /// Read up to `buffer.len` bytes. Returns a byte count or a negative ABI
-    /// error. Console input is not implemented yet, so fd 0 reads as EOF.
+    /// error. Console input is non-blocking: a zero return means no byte is
+    /// available yet, and the syscall layer decides whether to sleep.
     pub fn read(self: *Table, fd: u32, buffer: []u8) i64 {
         const slot = self.get(fd) orelse return abi.error_badf;
         switch (slot.kind) {
             .file => {
+                if (!readable(slot.flags)) return abi.error_badf;
                 const file = if (slot.file) |*value| value else return abi.error_badf;
+                if (file.entry.kind == .directory) return abi.error_isdir;
                 return @intCast(file.read(buffer));
             },
-            .console_in => return 0,
+            .console_in => {
+                var consumed: usize = 0;
+                while (consumed < buffer.len) : (consumed += 1) {
+                    buffer[consumed] = serial.tryReadByte() orelse break;
+                }
+                return @intCast(consumed);
+            },
             else => return abi.error_badf,
         }
     }
 
     /// Write from a kernel buffer. Returns a byte count or a negative ABI
-    /// error. Read-only files report `EROFS`.
+    /// error. Read-only files report `EROFS`, and descriptors opened for
+    /// reading report `EBADF`.
     pub fn write(self: *Table, fd: u32, buffer: []const u8) i64 {
         const slot = self.get(fd) orelse return abi.error_badf;
         switch (slot.kind) {
@@ -86,8 +107,10 @@ pub const Table = struct {
                 return @intCast(buffer.len);
             },
             .file => {
+                if (!writable(slot.flags)) return abi.error_badf;
                 const file = if (slot.file) |*value| value else return abi.error_badf;
                 if (!file.writable()) return abi.error_rofs;
+                if (file.entry.kind == .directory) return abi.error_isdir;
                 const bytes = file.write(buffer);
                 if (bytes == 0 and buffer.len != 0) return abi.error_io;
                 return @intCast(bytes);

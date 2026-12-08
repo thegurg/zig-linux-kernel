@@ -15,7 +15,7 @@ pub fn init() void {
     port.outb(com1 + 0, 0x01); // divisor low: 115200 baud
     port.outb(com1 + 1, 0x00); // divisor high
     port.outb(com1 + 3, 0x03); // 8 bits, no parity, one stop bit
-    port.outb(com1 + 2, 0xc7); // enable + clear FIFO
+    port.outb(com1 + 2, 0x07); // enable + clear FIFO, 1-byte trigger
     port.outb(com1 + 4, 0x03); // DTR + RTS
 }
 

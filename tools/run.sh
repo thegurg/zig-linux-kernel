@@ -59,7 +59,7 @@ has_m20_migration() {
 }
 
 missing=0
-for f in "$KERNEL" "$LIMINE_BIN/BOOTX64.EFI" "$OVMF_CODE" "$OVMF_VARS_SRC" "$ROOT/src/user/proc.elf" "$ROOT/src/user/m21.elf"; do
+for f in "$KERNEL" "$LIMINE_BIN/BOOTX64.EFI" "$OVMF_CODE" "$OVMF_VARS_SRC" "$ROOT/src/user/proc.elf" "$ROOT/src/user/m21.elf" "$ROOT/src/user/m22.elf"; do
   if [ ! -e "$f" ]; then echo "run.sh: missing $f" >&2; missing=1; fi
 done
 [ $missing -eq 0 ] || exit 1
@@ -128,6 +128,7 @@ QEMU=(
   -device virtio-net-pci,netdev=net0,disable-modern=on
   -boot order=c
   -device isa-debug-exit,iobase=0xf4,iosize=0x04
+  -monitor none
   -no-reboot
   -display none
 )
@@ -188,6 +189,24 @@ if [ "$MODE" != "run" ]; then
            grep -q "m21: user mmap ok" "$WORK/serial.log" &&
            grep -q "m21: user checks passed" "$WORK/serial.log" &&
            grep -qE "m21: user status=0 reap=reaped pid=[0-9]+" "$WORK/serial.log" &&
+           grep -q "M22 checks passed" "$WORK/serial.log" &&
+           grep -q "m22: user start" "$WORK/serial.log" &&
+           grep -q "m22: fs create ok" "$WORK/serial.log" &&
+           grep -q "m22: fs write ok" "$WORK/serial.log" &&
+           grep -q "m22: fs read ok" "$WORK/serial.log" &&
+           grep -q "m22: fs stat ok" "$WORK/serial.log" &&
+           grep -q "m22: fs append ok" "$WORK/serial.log" &&
+           grep -q "m22: fs truncate ok" "$WORK/serial.log" &&
+           grep -q "m22: fs readdir ok" "$WORK/serial.log" &&
+           grep -q "m22: fs unlink ok" "$WORK/serial.log" &&
+           grep -q "m22: fs rofs ok" "$WORK/serial.log" &&
+           grep -q "m22: spawn cat ok" "$WORK/serial.log" &&
+           grep -q "m22: spawn ls ok" "$WORK/serial.log" &&
+           grep -q "m22: spawn ok" "$WORK/serial.log" &&
+           grep -q "m22: checks passed" "$WORK/serial.log" &&
+           grep -q "welcome to zig-kernel" "$WORK/serial.log" &&
+           grep -q "ls: bin/" "$WORK/serial.log" &&
+           grep -qE "m22: root mounts=3 applet_bytes=[0-9]+ status=0 reap=reaped pid=[0-9]+" "$WORK/serial.log" &&
            grep -q "shell: help commands=8" "$WORK/serial.log" &&
            grep -q "shell: mem total_pages=" "$WORK/serial.log" &&
            grep -q "shell: cpus online=" "$WORK/serial.log" &&
@@ -207,8 +226,8 @@ if [ "$MODE" != "run" ]; then
            grep -q "m18: sector read lba=0 signature=ok oem=ZIGKERNL" "$WORK/serial.log" &&
            grep -q "m18: sector write/read lba=.* bytes=512 ok" "$WORK/serial.log" &&
            grep -q "m18: fat type=fat16 clusters=.* root_cluster=0 cluster_bytes=512" "$WORK/serial.log" &&
-           grep -q "m18: vfs fat read file=/HELLO.TXT bytes=15" "$WORK/serial.log" &&
-           grep -q "m18: vfs nested read file=/SUB/NESTED.TXT bytes=20" "$WORK/serial.log" &&
+           grep -q "m18: vfs fat read file=/fat/HELLO.TXT bytes=15" "$WORK/serial.log" &&
+           grep -q "m18: vfs nested read file=/fat/SUB/NESTED.TXT bytes=20" "$WORK/serial.log" &&
            grep -q "m18: vfs cluster chain bytes=1300 ok" "$WORK/serial.log" &&
            grep -qE "m18: initramfs bytes=[0-9]+ file_bytes=21" "$WORK/serial.log" &&
            grep -q "m18: init from fat status=42 reap=reaped pid=.*" "$WORK/serial.log" &&
@@ -325,4 +344,4 @@ if [ "$MODE" != "run" ]; then
   esac
 fi
 
-exec "${QEMU[@]}" -serial stdio
+exec "${QEMU[@]}" -serial "${ZIG_KERNEL_SERIAL:-stdio}"

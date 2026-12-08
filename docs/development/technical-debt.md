@@ -402,16 +402,19 @@ shootdown before the old root is freed.
 
 The ABI uses `RAX` for the number, `RDI/RSI/RDX/R10/R8/R9` for arguments, and
 `RAX` for the result. M21 adds `open`, `read`, `write`, `close`, `fstat`,
-`stat`, `lseek`, `brk`, and `mmap` on top of the original `write`, `exit`,
-`yield`, `sleep_ms`, and `getpid`. `exit` still takes only the low 32 bits as a
-status, and `getpid` returns the scheduler task ID, not a process handle.
+`stat`, `lseek`, `brk`, and `mmap`; M22 adds `getdents`, `mkdir`, `unlink`,
+`spawn`, and `wait`. `exit` still takes only the low 32 bits as a status,
+`getpid` returns the scheduler task ID, and `wait` returns an exit status in the
+same register as an error, so a negative child status cannot be distinguished
+from a failure.
 
-The interface is deliberately small: there is no `fork`, `exec`, `wait`, pipe,
-signal, `getdents`, `munmap`, `mprotect`, or file-backed `mmap`; console input
-returns EOF; and `write`/`read` bounce through a 256-byte kernel buffer. File
-descriptors live in a fixed 16-slot table, so a program cannot raise its limit.
-The numbers and errors should be treated as a project-local ABI rather than a
-stable or Linux-compatible system-call contract.
+The interface is deliberately small: there is no `fork`, `exec`, pipe, signal,
+`munmap`, `mprotect`, or file-backed `mmap`; and `write`/`read` bounce through a
+256-byte kernel buffer. Console input is polled by sleeping in 10 ms steps
+inside the read syscall rather than by an interrupt-driven TTY. File descriptors
+live in a fixed 16-slot table, so a program cannot raise its limit. The numbers
+and errors should be treated as a project-local ABI rather than a stable or
+Linux-compatible system-call contract.
 
 ### 24. The storage stack is polling-only, read-only, and single-request
 
@@ -430,13 +433,16 @@ policy beyond a bounded spin.
 FAT is read-only. There is no create, delete, rename, truncate, or metadata
 update; FAT12 is rejected; only 512-byte logical sectors are accepted; `..` is
 rejected; and reads restart the cluster walk instead of caching the chain. The
-VFS has no permissions, directory streams, or concurrent mount support, and the
-mount table is not locked because mounts currently happen once during boot.
+VFS has no permissions or concurrent mount support, and the mount table is not
+locked because mounts currently happen once during boot.
 
-M21 adds an optional VFS backend `write_fn` and a `File.write()` path, but every
-current mount leaves it null. Ring 3 can now open, read, seek, and close files,
-but any write-mode `open` returns `EROFS` because there is no writable backend.
-A writable RAM filesystem is planned for M22.
+M22 adds a writable backend, [`src/fs/ramfs.zig`](../../src/fs/ramfs.zig), and
+VFS create/write/truncate/unlink/readdir hooks. The RAM root is volatile,
+flat, and bounded to 64 nodes, 128-byte paths, and 64 KiB per file; there is no
+rename, persistence, or metadata update beyond size. FAT and tar remain
+read-only, so `/fat` and `/initramfs` still return `EROFS` for writes. Directory
+entries are explicit only in RAMFS; FAT and tar do not expose directory
+streams of their own.
 
 ### 25. Networking is polling-only, static, and kernel-side
 
@@ -463,18 +469,21 @@ file descriptors for the VFS and console. The virtqueue layout arithmetic is
 also duplicated between `virtio_blk.zig` and `virtio_net.zig`; a third legacy
 virtio driver should factor it into one module.
 
-### 26. Userland is a test image with a read-only filesystem
+### 26. Userland is a small multicall image with a volatile root
 
 **Status: PARTIAL.** **Sources:**
-[`src/user/m21.zig`](../../src/user/m21.zig),
+[`src/user/m22.zig`](../../src/user/m22.zig),
 [`src/user_abi.zig`](../../src/user_abi.zig),
 [`src/fd.zig`](../../src/fd.zig).
 
-The only Zig userland program is the M21 selftest image. It has no libc, no
-startup runtime beyond the assembly shim, and no reusable syscall library. The
-file-descriptor table is a fixed 16-slot array, descriptors are not inherited,
-and there is no `fork`, `exec`, `wait`, pipe, or signal interface. Console input
-returns EOF, so an interactive user shell is impossible.
+The Zig userland is one multicall image that becomes `init`, `sh`, `ls`, `cat`,
+and `m22test` through `argv[0]`. It has no libc, no startup runtime beyond the
+assembly shim, and no reusable syscall library. The file-descriptor table is a
+fixed 16-slot array, descriptors are not inherited, and there is no `fork`,
+`exec`, pipe, or signal interface. The shell reads blocking console input, but
+the underlying UART read polls in 10 ms sleeps rather than using an interrupt
+handler or line discipline. The writable root is RAM-only, so user files and
+the installed userland disappear on reboot.
 
 User memory is limited to a growable `brk` window and anonymous private `mmap`.
 There is no `munmap`, `mprotect`, file-backed mapping, demand paging, or
@@ -505,8 +514,8 @@ most of the range.
 | Process lifecycle | **IMPLEMENTED** | Process table, spawn/wait/reap, stored status, generation handles. |
 | File descriptors | **IMPLEMENTED** | Per-task 16-slot table over the VFS and console; open/read/write/close/fstat/stat/lseek. |
 | User heap and anonymous mmap | **PARTIAL** | `brk` grows only; `mmap` is anonymous-private only; no `munmap`/`mprotect`. |
-| Ring-3 process API | **PARTIAL** | File descriptors, `brk`, and `mmap` exist; no spawn/wait/reap/`fork`/`exec` syscalls. |
-| Zig userland runtime | **PARTIAL** | One freestanding test image; no libc, shell, or reusable syscall library. |
+| Ring-3 process API | **PARTIAL** | File descriptors, `brk`, `mmap`, `spawn`, and `wait` exist; no `fork`/`exec`, pipes, or signals. |
+| Zig userland runtime | **PARTIAL** | One freestanding multicall image; no libc or reusable syscall library. |
 | NX on kernel mappings | **DEFERRED** | User half only; kernel data pages remain executable. |
 | Ready-task migration | **PARTIAL** | Idle-path work stealing for `migratable` tasks; no periodic balancing. |
 | Panic diagnostics | **PARTIAL** | Frame-pointer walk and per-CPU dump; no DWARF/CFI unwinder. |
@@ -520,15 +529,15 @@ most of the range.
 | MSI/MSI-X and modern virtio | **DEFERRED** | Polling and the legacy interface are the M18/M19 path. |
 | Block layer | **IMPLEMENTED** | Sector reads/writes with capacity checks. |
 | FAT16/FAT32 | **IMPLEMENTED** | Read-only, short and VFAT long names, cluster chains; FAT12 deferred. |
-| VFS | **PARTIAL** | Fixed mount table, longest-prefix matching, stateless reads, optional write hook; no permissions, directory streams, or writable backend. |
+| VFS | **PARTIAL** | Fixed mount table, longest-prefix matching, directory entries, and write/create/readdir hooks; no permissions or concurrent mount support. |
 | Initramfs | **IMPLEMENTED** | Limine module plus ustar reader. |
-| Filesystem writes | **PARTIAL** | VFS write hook exists; every current mount is read-only and write-mode opens return `EROFS`. |
+| Writable RAM root | **PARTIAL** | Volatile, flat, 64 nodes, 64 KiB per file; no rename, persistence, or on-disk FAT writes. |
 | virtio-net polling | **IMPLEMENTED** | Legacy RX/TX split queues, MAC negotiation, polling, single outstanding TX. |
 | Ethernet/ARP/IPv4/ICMP/UDP | **IMPLEMENTED** | Checksums, gateway routing, loopback; no fragmentation or reassembly. |
 | UDP sockets | **PARTIAL** | Eight fixed slots, one pending datagram each, kernel-side only. |
 | DNS | **PARTIAL** | A/IN query and answer parsing; one attempt; deterministic test stub. |
 | TCP, DHCP, IPv6, socket syscalls | **DEFERRED** | Planned after M21. |
-| Test coverage | **PARTIAL** | M11-M21 tests added; gaps listed above. |
+| Test coverage | **PARTIAL** | M11-M22 tests added; gaps listed above. |
 | Resource limits | **PARTIAL** | 4 GiB PMM, 64 MiB heap, 32 tasks, 16 processes, 8 CPUs. |
 
 ## Related documentation

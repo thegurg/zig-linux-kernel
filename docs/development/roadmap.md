@@ -4,7 +4,7 @@
 in this document is implemented unless it is also described as implemented in
 the architecture documents.
 
-**Current status:** M0-M21 are complete and validated through the QEMU test
+**Current status:** M0-M22 are complete and validated through the QEMU test
 flow. Later work is recorded separately at the end of this document.
 
 ## Pre-M11 bugfix pass (complete)
@@ -954,9 +954,129 @@ signals. The Zig program is a test image, not a libc. These are recorded in
 [technical debt](../development/technical-debt.md) and in the
 [userland page](../architecture/userland.md).
 
+## M22: writable root and user shell (complete)
+
+### Goal
+
+Replace the read-only FAT root with a writable in-memory root, expose directory
+and file-write syscalls, add user process creation and waiting, and hand the
+serial console to a small Zig userland with an interactive shell.
+
+### Scope
+
+1. **Writable root** — a RAM filesystem at `/`; FAT remains a read-only volume
+   at `/fat`, and the tar initramfs remains at `/initramfs`.
+2. **Directory and write syscalls** — `getdents`, `mkdir`, `unlink`, and
+   write-mode `open` with `O_CREAT`, `O_TRUNC`, and `O_APPEND`.
+3. **Process control** — `spawn` from a VFS path plus `wait` with an optional
+   timeout and reaping.
+4. **Zig userland** — one freestanding multicall image installed as `init`,
+   `sh`, `ls`, `cat`, and `m22test`, with `init` starting an interactive shell
+   on normal boot.
+5. **Console input** — a non-blocking UART read primitive that the syscall layer
+   turns into a blocking read.
+
+### Tests
+
+- A ring-3 program creates, writes, reads, stats, appends to, truncates, lists,
+  and unlinks files under `/tmp` on the writable root.
+- A write to `/fat` still returns `EROFS`.
+- The same program spawns `/bin/cat` and `/bin/ls` through `spawn`/`wait`, checks
+  their output and exit status, and leaves the process table empty after reap.
+- Normal boot loads `/bin/init`, which spawns `/bin/sh`; an interactive harness
+  sends `help`, `ls /`, `cat /etc/motd`, and `echo hello zig` over the serial
+  port and checks the replies.
+- The existing M0-M21 tests still pass.
+
+### Results
+
+M22 landed with the same writable root used by both the selftest and normal
+boot.
+
+- [`src/fs/ramfs.zig`](../../src/fs/ramfs.zig) implements a flat, bounded RAM
+  filesystem: 64 nodes, 128-byte paths, 63-byte names, and 64 KiB per file. It
+  supports create, write, append, truncate, unlink, and `readdir`, with one
+  IRQ-safe lock and heap-backed contents.
+- [`src/fs/vfs.zig`](../../src/fs/vfs.zig) gained explicit directory entries and
+  optional `write`, `create`, `unlink`, `truncate`, and `readdir` hooks, plus
+  `File.write/truncate/readdir`, `create`, `mkdir`, `unlink`, and the
+  `writable`/`creatable`/`removable` capability checks.
+- [`src/storage.zig`](../../src/storage.zig) mounts RAMFS at `/`, creates the
+  mount-point directories, installs the userland and `/etc/motd`/`/README`, then
+  mounts the tar archive at `/initramfs` and FAT at `/fat`.
+- [`src/user_abi.zig`](../../src/user_abi.zig) defines syscalls 14-18, the new
+  error codes, the directory stat kind, `Dirent`, `max_args = 8`,
+  `max_arg_len = 64`, and `max_spawn_image = 64 KiB`.
+- [`src/fd.zig`](../../src/fd.zig) enforces access modes, rejects directory reads
+  with `EISDIR`, and drains the UART non-blocking for fd 0.
+- [`src/syscall.zig`](../../src/syscall.zig) implements `getdents`, `mkdir`,
+  `unlink`, `spawn`, `wait`, write-mode `open`, directory-aware `stat`/`fstat`,
+  and the blocking console read loop.
+- [`src/user/m22.zig`](../../src/user/m22.zig) is the multicall userland;
+  [`src/user/m22_start.S`](../../src/user/m22_start.S) and
+  [`src/user/m22.ld`](../../src/user/m22.ld) provide its entry shim and layout.
+- [`src/main.zig`](../../src/main.zig) adds `selftestM22` and starts
+  `/bin/init` on normal boot with an in-kernel shell fallback.
+- [`src/process.zig`](../../src/process.zig) changed `wait` to sleep between
+  checks instead of busy-yielding. A busy yield inside the syscall runs with
+  interrupts disabled and can keep the CPU from its idle task, starving the
+  timer that must wake a blocked child.
+
+The default KVM run logged:
+
+```text
+selftest: checking M22 writable root and user shell
+m22: user start
+m22: sleep ok
+m22: fs create ok
+m22: fs write ok
+m22: fs read ok
+m22: fs stat ok
+m22: fs append ok
+m22: fs truncate ok
+m22: fs readdir ok
+m22: fs unlink ok
+m22: fs rofs ok
+m22: spawn cat ok
+m22: spawn ls ok
+m22: spawn ok
+m22: checks passed
+m22: root mounts=3 applet_bytes=13944 status=0 reap=reaped pid=1
+selftest: M22 checks passed
+```
+
+The interactive serial harness additionally observed:
+
+```text
+init: starting /bin/sh
+sh: type 'help' for commands
+$ help
+commands: help echo exit ls cat
+$ ls /
+ls: fat/
+ls: initramfs/
+ls: bin/
+ls: etc/
+ls: tmp/
+ls: README
+$ cat /etc/motd
+welcome to zig-kernel
+$ echo hello zig
+hello zig
+$ exit
+init: shell exited 0
+```
+
+Limitations carried forward: the writable root is in memory and is lost on
+reboot; it is flat and bounded; FAT remains read-only; there is no `fork`/`exec`,
+`pipe`, signal, `munmap`, `mprotect`, or file-backed `mmap`; console input is
+polled in 10 ms sleeps rather than interrupt-driven. These are recorded in
+[technical debt](../development/technical-debt.md) and in the
+[userland page](../architecture/userland.md).
+
 ## Later work
 
-The following items remain deferred beyond M21. They are ordered by
+The following items remain deferred beyond M22. They are ordered by
 dependency, not by priority.
 
 | Item | Status | Notes |
@@ -967,11 +1087,11 @@ dependency, not by priority.
 | Per-CPU heap arenas | **PLANNED** | One global lock serializes all allocations. |
 | PCID/generation TLB fast path | **PLANNED** | Shootdowns currently use global mailboxes. |
 | More than 8 CPUs | **PLANNED** | `max_cpus = 8`; GDT/TSS layout must change. |
-| Writable RAM filesystem root | **PLANNED** | M22: mount a writable in-memory filesystem at `/` and keep FAT as a read-only volume. |
-| Directory streams and permissions | **PLANNED** | `getdents`, `chdir`, and mode bits are not implemented. |
+| Persistent writable storage | **PLANNED** | The M22 root is RAM-only; on-disk writes, rename, and fsync are not implemented. |
+| Permissions and `chdir` | **PLANNED** | Directory streams exist, but there are no mode bits or current-directory state. |
 | `fork`/`exec`, pipes, signals | **PLANNED** | Descriptors are not inherited and there is no job control. |
 | `munmap`, `mprotect`, file-backed `mmap` | **PLANNED** | Current `mmap` is anonymous-private only. |
-| Console input and a user shell | **PLANNED** | fd 0 returns EOF; the shell is still in-kernel. |
+| Interrupt-driven console TTY | **PLANNED** | Console input currently polls the UART in the syscall loop. |
 | Linux ABI compatibility subset | **PLANNED** | Optional later path to run static musl/busybox binaries. |
 
 ## Milestone history
@@ -1003,6 +1123,7 @@ dependency, not by priority.
 | M19 | **IMPLEMENTED** | Legacy virtio-net polling, Ethernet/ARP/IPv4/ICMP/UDP, loopback, fixed UDP sockets, DNS client and deterministic stub. |
 | M20 | **IMPLEMENTED** | Serial shell, panic unwinding and per-CPU dump, cross-CPU NMI watchdog, opt-in ready-task migration, PMM/VMM/heap failure injection, mixed stress, panic-test image. |
 | M21 | **IMPLEMENTED** | Per-task file descriptors over the VFS, `fstat`/`stat`/`lseek`, growable `brk`, anonymous `mmap`, shared ring-3 ABI, and a freestanding Zig userland fixture. |
+| M22 | **IMPLEMENTED** | Writable RAM filesystem root, VFS write/create/mkdir/unlink/truncate/readdir, `getdents`/`spawn`/`wait`, blocking console input, a multicall Zig userland, and an interactive userland shell on normal boot. |
 
 ## Related documentation
 

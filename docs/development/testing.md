@@ -2,7 +2,7 @@
 
 **Purpose:** describe the host tests, the QEMU selftest, the fault test, the
 fallback boot test, the panic test, the harness assertions, and the validation
-recorded for M20.
+recorded for M22.
 
 **Implementation status:** the test flow is **IMPLEMENTED** and is the required
 verification path for each milestone. Coverage gaps are documented below and in
@@ -13,7 +13,7 @@ verification path for each milestone. Coverage gaps are documented below and in
 | Layer | Command | What it proves |
 | --- | --- | --- |
 | Host unit tests | part of `zig build test` | The host harness, Limine bindings, and the pure FAT/tar/VFS and network packet modules run. |
-| QEMU selftest | `tools/run.sh <selftest> --test` | Boot, memory, interrupts, per-CPU scheduling, per-CPU timers, ACPI/IOAPIC delivery, synchronization, FPU, LAPIC/IPIs, concurrent allocation, TLB-shootdown, storage, networking, shell, panic diagnostics, NMI delivery, migration, failure injection, and mixed stress work together. |
+| QEMU selftest | `tools/run.sh <selftest> --test` | Boot, memory, interrupts, per-CPU scheduling, per-CPU timers, ACPI/IOAPIC delivery, synchronization, FPU, LAPIC/IPIs, concurrent allocation, TLB-shootdown, storage, networking, shell, panic diagnostics, NMI delivery, migration, failure injection, mixed stress, the writable RAM root, directory/write syscalls, `spawn`/`wait`, and the userland work together. |
 | QEMU fault test | `tools/run.sh <fault-test> --test-fault` | The `#PF` gate, `CR2` reporting, and fatal-exception exit path work. |
 | QEMU fallback boot | `tools/run.sh <fallback> --test-boot` | A `force_pit` image reaches the legacy PIT timer path and the idle transition. |
 | QEMU panic test | `tools/run.sh <panic-test> --test-panic` | The frame-pointer stack walk, per-CPU dump, and panic exit path work. |
@@ -33,6 +33,7 @@ test {
     _ = @import("limine.zig");
     _ = @import("fs/block.zig");
     _ = @import("fs/fat.zig");
+    _ = @import("fs/ramfs.zig");
     _ = @import("fs/tar.zig");
     _ = @import("fs/vfs.zig");
     _ = @import("net/arp.zig");
@@ -54,9 +55,9 @@ test binary. Only pure, platform-independent modules may be imported there;
 kernel subsystems are exercised through QEMU because they depend on x86_64 state
 and devices. The host test run currently executes twenty-six tests: the harness
 and Limine marker checks, four FAT16/FAT32 tests that build images in memory,
-two tar tests, two VFS mount/offset tests, and fifteen network tests covering
-Ethernet framing, ARP, IPv4, ICMP, UDP, checksums, and DNS encoding and answer
-decompression.
+two tar tests, two VFS mount/offset tests, one RAM-filesystem path-normalization
+test, and fifteen network tests covering Ethernet framing, ARP, IPv4, ICMP,
+UDP, checksums, and DNS encoding and answer decompression.
 
 ## QEMU selftest
 
@@ -101,7 +102,7 @@ initialization, `kmain` runs the checks in this order.
 | M18 sector read | `m18: sector read lba=0 signature=ok oem=ZIGKERNL` | Sector 0 has the FAT boot signature and the generated OEM name. |
 | M18 sector write | `m18: sector write/read lba=8191 bytes=512 ok` | A deterministic 512-byte pattern written to the final sector reads back identically. |
 | M18 FAT | `m18: fat type=fat16 clusters=... root_cluster=0 cluster_bytes=512` | The BPB is parsed and the FAT16 geometry is accepted. |
-| M18 VFS reads | `m18: vfs fat read file=/HELLO.TXT bytes=15`, `m18: vfs nested read file=/SUB/NESTED.TXT bytes=20`, `m18: vfs cluster chain bytes=1300 ok` | Single-cluster, subdirectory, and multi-cluster files resolve through the VFS and read correctly. |
+| M18 VFS reads | `m18: vfs fat read file=/fat/HELLO.TXT bytes=15`, `m18: vfs nested read file=/fat/SUB/NESTED.TXT bytes=20`, `m18: vfs cluster chain bytes=1300 ok` | Single-cluster, subdirectory, and multi-cluster files resolve through the FAT mount under the writable root. |
 | M18 initramfs | `m18: initramfs bytes=... file_bytes=21` | The Limine module is found, its tar checksum is valid, and the same path resolves through the `/initramfs` mount. |
 | M18 init from FAT | `m17: proc argv=init,basic env=M18=1`, `m18: init from fat status=42 reap=reaped pid=...` | `INIT.ELF` is read from FAT, spawned, run, waited on, and reaped. |
 | M18 result | `M18 checks passed` | The storage group completed with an empty process table. |
@@ -119,13 +120,18 @@ initialization, `kmain` runs the checks in this order.
 | M20 migration | `m20: migration workers=4 observed_cpus=... migrations=... mask=0x...` | Migratable tasks are stolen by idle CPUs, run on more than one CPU, and all complete. Single-CPU runs print `m20: migration skipped cpus=1`. |
 | M20 stress | `m20: stress workers=4 user=1 errors=0 tlb=... free_pages=...->...` | Heap, map/unmap shootdowns, timers, sleeps, and user processes run together with no errors and no leaked pages. |
 | M20 result | `M20 checks passed` | The robustness/observability group completed. |
-| M21 user file descriptors | `m21: user start`, `m21: user fd ok` | The Zig userland program opens `/HELLO.TXT`, checks its `fstat` size, reads and compares the contents, seeks and re-reads, closes it, observes `EBADF`, and verifies `ENOENT` for a missing path. |
-| M21 user stat | `m21: user stat ok` | `stat("/SUB/NESTED.TXT")` reports size 20 without an open descriptor. |
+| M21 user file descriptors | `m21: user start`, `m21: user fd ok` | The Zig userland program opens `/fat/HELLO.TXT`, checks its `fstat` size, reads and compares the contents, seeks and re-reads, closes it, observes `EBADF`, and verifies `ENOENT` for a missing path. |
+| M21 user stat | `m21: user stat ok` | `stat("/fat/SUB/NESTED.TXT")` reports size 20 without an open descriptor. |
 | M21 user brk | `m21: user brk ok` | `brk` grows by two pages; both pages read as zero and a written pattern reads back. |
 | M21 user mmap | `m21: user mmap ok` | Anonymous private `mmap` returns a page-aligned address, the pages are zero-filled, and writes survive a read-back. |
 | M21 result | `m21: user checks passed`, `m21: user status=0 reap=reaped pid=...`, `M21 checks passed` | The user program exits 0, is reaped, and leaves the process table empty. |
+| M22 RAM root | `m22: user start`, `m22: fs create ok`, `m22: fs write ok`, `m22: fs read ok`, `m22: fs stat ok`, `m22: fs append ok`, `m22: fs truncate ok`, `m22: fs readdir ok`, `m22: fs unlink ok` | The user program creates, writes, reads, stats, appends to, truncates, lists, and unlinks files under `/tmp` on the writable root. |
+| M22 read-only volume | `m22: fs rofs ok` | A write-mode open on `/fat` still returns `EROFS`. |
+| M22 spawn | `m22: spawn cat ok`, `m22: spawn ls ok`, `m22: spawn ok` | `/bin/cat` and `/bin/ls` load from the RAM root through `spawn`, their output is checked, `wait` returns the status, and the processes are reaped. |
+| M22 mount/userland | `m22: root mounts=3 applet_bytes=... status=0 reap=reaped pid=...` | Three mounts are present (`/`, `/fat`, `/initramfs`), the embedded applet is non-empty, and the final process is reaped cleanly. |
+| M22 result | `selftest: M22 checks passed` | The writable root, userland install, applet spawn, and reap paths all ran. The interactive `welcome to zig-kernel` / `ls: bin/` lines come from the separate PTY harness, not this assertion list. |
 | `int3` | `returned from int3` | Triggers a breakpoint on the BSP and proves the handler resumes. |
-| Success | `M21 checks passed` | Exits QEMU successfully after `int3` returns. |
+| Success | `M22 checks passed` | Exits QEMU successfully after `int3` returns. |
 
 The panic-test image additionally asserts `[panic] M20 panic test`,
 `panic: per-cpu dump`, `panic: stack`, at least one
@@ -347,6 +353,72 @@ The selftest mode times out after 120 seconds; the fault and panic modes after
 expected to stay idle.
 
 ## Recorded validation
+
+### M22 validation
+
+M22 validation ran the full matrix:
+
+- `zig build` (default ReleaseSafe): passed;
+- default KVM `zig build test` (`SMP=4`): passed;
+- TCG `ZIG_KERNEL_NO_KVM=1 zig build test`: passed;
+- `ZIG_KERNEL_SMP=2 zig build test`: passed;
+- `ZIG_KERNEL_SMP=1 zig build test`: passed;
+- `zig build -Doptimize=Debug test`: passed;
+- an interactive serial harness sent `help`, `ls /`, `cat /etc/motd`,
+  `echo hello zig`, and `exit` to the normal-boot shell and received the
+  expected replies;
+- `zig fmt --check build.zig src tools`, `git diff --check`,
+  `bash -n tools/run.sh`, `bash -n tools/build-user.sh`, and the Python compile
+  checks passed.
+
+The default KVM run reported:
+
+```text
+selftest: checking M22 writable root and user shell
+m22: user start
+m22: sleep ok
+m22: fs create ok
+m22: fs write ok
+m22: fs read ok
+m22: fs stat ok
+m22: fs append ok
+m22: fs truncate ok
+m22: fs readdir ok
+m22: fs unlink ok
+m22: fs rofs ok
+m22: spawn cat ok
+m22: spawn ls ok
+m22: spawn ok
+m22: checks passed
+m22: root mounts=3 applet_bytes=13944 status=0 reap=reaped pid=1
+selftest: M22 checks passed
+```
+
+The interactive harness observed the normal-boot userland:
+
+```text
+init: starting /bin/sh
+sh: type 'help' for commands
+$ help
+commands: help echo exit ls cat
+$ ls /
+ls: fat/
+ls: initramfs/
+ls: bin/
+ls: etc/
+ls: tmp/
+ls: README
+$ cat /etc/motd
+welcome to zig-kernel
+$ echo hello zig
+hello zig
+$ exit
+init: shell exited 0
+```
+
+The single-CPU run prints the M20 skip markers as before
+(`m20: nmi skipped cpus=1`, `m20: migration skipped cpus=1`) and still passes
+the M21/M22 userland checks, because the userland paths do not require SMP.
 
 ### M21 validation
 
@@ -769,12 +841,12 @@ commit. Earlier M10-M13 validation remains in
 
 | Feature | Status | Notes |
 | --- | --- | --- |
-| Host test harness | **IMPLEMENTED** | Harness, Limine marker, and pure FAT/tar/VFS and network tests; twenty-six tests total. |
-| QEMU selftest | **IMPLEMENTED** | Checks M1c-M21 behavior, AP scheduling, IPIs, per-CPU timers, ACPI/IOAPIC delivery, concurrent allocation, TLB hardening, timekeeping, join, priorities, ring 3, address-space isolation, user copies, general ELF loading, W^X/NX, argv/envp, process lifecycle, PCI/virtio-blk, FAT/VFS, initramfs, virtio-net, ARP/ICMP/UDP/DNS, shell, failure injection, NMI delivery, migration, mixed stress, file descriptors, `brk`/`mmap`, a Zig userland program, and `int3`. |
+| Host test harness | **IMPLEMENTED** | Harness, Limine marker, and pure FAT/RAMFS/tar/VFS and network tests; twenty-six tests total. |
+| QEMU selftest | **IMPLEMENTED** | Checks M1c-M22 behavior, AP scheduling, IPIs, per-CPU timers, ACPI/IOAPIC delivery, concurrent allocation, TLB hardening, timekeeping, join, priorities, ring 3, address-space isolation, user copies, general ELF loading, W^X/NX, argv/envp, process lifecycle, PCI/virtio-blk, RAMFS/FAT/VFS, initramfs, virtio-net, ARP/ICMP/UDP/DNS, shell, failure injection, NMI delivery, migration, mixed stress, file descriptors, `brk`/`mmap`, directory/write syscalls, `spawn`/`wait`, a Zig userland program, and `int3`. |
 | QEMU fault test | **IMPLEMENTED** | Verifies #PF and CR2 with APs online. |
 | QEMU fallback boot test | **IMPLEMENTED** | `force_pit` image reaches the PIT timer path and idle transition. |
 | QEMU panic test | **IMPLEMENTED** | Verifies the frame-pointer stack walk, per-CPU dump, and panic exit. |
-| Log-marker assertions | **IMPLEMENTED** | Marker list plus dynamic `smp: cpus=<N>` and M11-M20 test results. |
+| Log-marker assertions | **IMPLEMENTED** | Marker list plus dynamic `smp: cpus=<N>` and M11-M22 test results. |
 | Dynamic SMP assertion | **IMPLEMENTED** | Derived from `ZIG_KERNEL_SMP`; verified with 1, 2, and 4 CPUs. |
 | AP exception/FPU test | **IMPLEMENTED** | `int3` on CPU 1 with XMM5 preservation. |
 | TLB-shootdown test | **IMPLEMENTED** | Counter check, IRQ-off target, and concurrent shootdowns. |

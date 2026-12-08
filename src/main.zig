@@ -43,7 +43,7 @@ const diagnostics = @import("diagnostics.zig");
 const shell = @import("shell.zig");
 const watchdog = @import("watchdog.zig");
 
-pub const version = "0.21.0-m21";
+pub const version = "0.22.0-m22";
 
 const timer_hz: u32 = time.tick_hz;
 const timer_test_ticks: u64 = 30;
@@ -90,6 +90,10 @@ const m19_dns_name = "example.com";
 const m21_wait_timeout_ms: u64 = 2_000;
 const m21_argv = [_][]const u8{ "m21", "syscalls" };
 const m21_env = [_][]const u8{"M21=1"};
+
+const m22_wait_timeout_ms: u64 = 3_000;
+const m22_argv = [_][]const u8{"m22test"};
+const m22_init_argv = [_][]const u8{"init"};
 
 const m20_shell_stack_size = 16 * 1024;
 var m20_shell_stack: [m20_shell_stack_size]u8 align(16) = undefined;
@@ -724,6 +728,13 @@ export fn kmain() callconv(.c) noreturn {
         }
         serial.write("selftest: M21 checks passed\n");
 
+        serial.write("selftest: checking M22 writable root and user shell\n");
+        if (!selftestM22()) {
+            serial.write("selftest: M22 checks failed\n");
+            qemu.exit(qemu.EXIT_FAILURE);
+        }
+        serial.write("selftest: M22 checks passed\n");
+
         serial.write("selftest: triggering int3\n");
         asm volatile ("int3");
         serial.write("selftest: returned from int3\n");
@@ -766,17 +777,44 @@ export fn kmain() callconv(.c) noreturn {
         pic.unmask(0);
         console.print("timer: source=pit, {d} Hz, IRQ0 unmasked\n", .{timer_hz});
     }
-    // Interactive shell task. The M20 selftest drives `shell.execute` directly
-    // instead of waiting for host input, so this task is only created on the
-    // normal boot path.
-    if (sched.create("shell", shell.taskEntry, &m20_shell_stack) == null) {
-        console.write("shell: task creation failed\n");
-    } else {
-        console.write("shell: COM1 task ready\n");
+    // Normal boot hands the console to the userland `/bin/init`, which starts
+    // the Zig shell. The kernel shell remains available to the selftests
+    // through `shell.runScript` and is used as a fallback if the image cannot
+    // be loaded from the RAM root.
+    if (!startUserInit()) {
+        console.write("init: userland unavailable, starting kernel shell\n");
+        if (sched.create("shell", shell.taskEntry, &m20_shell_stack) == null) {
+            console.write("shell: task creation failed\n");
+        } else {
+            console.write("shell: COM1 task ready\n");
+        }
     }
 
     console.write("scheduler: boot task exiting to idle (interrupts enabled there)\n");
     sched.exit();
+}
+
+/// Load `/bin/init` from the writable root and start it as a user process. The
+/// handle is intentionally not retained: init is the long-lived foreground
+/// process and restarts its own shell.
+fn startUserInit() bool {
+    var file = vfs.open("/bin/init") orelse return false;
+    const size: usize = @intCast(file.entry.size);
+    if (size == 0 or size > 64 * 1024) return false;
+
+    const image = heap.alloc(size, 16) orelse return false;
+    defer heap.free(image, size);
+    if (file.readAll(image[0..size]) == null) return false;
+
+    _ = process.spawn(image[0..size], .{
+        .name = "init",
+        .argv = &m22_init_argv,
+    }) catch |err| {
+        console.print("init: spawn failed: {s}\n", .{@errorName(err)});
+        return false;
+    };
+    console.write("init: userland started\n");
+    return true;
 }
 
 fn banner() void {
@@ -2410,8 +2448,9 @@ fn selftestM18() bool {
     if (!std.mem.eql(u8, &pattern, &readback)) return false;
     console.print("m18: sector write/read lba={d} bytes=512 ok\n", .{last_sector});
 
-    // FAT mount and direct reads. `storage.init` mounted the same volume at
-    // `/`; the selftest exercises both the direct API and the VFS path.
+    // FAT mount and direct reads. `storage.init` mounts the volume at `/fat`
+    // under the writable RAM root; the selftest exercises both the direct API
+    // and the VFS path.
     if (!status.fat) {
         console.print("m18: fat mount failed: {s}\n", .{
             @errorName(status.fat_error orelse error.NotFat),
@@ -2426,23 +2465,23 @@ fn selftestM18() bool {
         fat.clusterBytes(volume),
     });
 
-    var file = vfs.open("/HELLO.TXT") orelse {
+    var file = vfs.open("/fat/HELLO.TXT") orelse {
         console.write("m18: vfs open HELLO.TXT failed\n");
         return false;
     };
     var hello: [64]u8 = undefined;
     const hello_len = file.readAll(&hello) orelse return false;
     if (!std.mem.eql(u8, hello[0..hello_len], "hello from fat\n")) return false;
-    console.print("m18: vfs fat read file={s} bytes={d}\n", .{ "/HELLO.TXT", hello_len });
+    console.print("m18: vfs fat read file={s} bytes={d}\n", .{ "/fat/HELLO.TXT", hello_len });
 
-    file = vfs.open("/SUB/NESTED.TXT") orelse return false;
+    file = vfs.open("/fat/SUB/NESTED.TXT") orelse return false;
     var nested: [64]u8 = undefined;
     const nested_len = file.readAll(&nested) orelse return false;
     if (!std.mem.eql(u8, nested[0..nested_len], "nested file contents")) return false;
-    console.print("m18: vfs nested read file={s} bytes={d}\n", .{ "/SUB/NESTED.TXT", nested_len });
+    console.print("m18: vfs nested read file={s} bytes={d}\n", .{ "/fat/SUB/NESTED.TXT", nested_len });
 
     // A multi-cluster file through the VFS exercises cluster-chain following.
-    file = vfs.open("/BIG.BIN") orelse return false;
+    file = vfs.open("/fat/BIG.BIN") orelse return false;
     var big: [1300]u8 = undefined;
     const big_len = file.readAll(&big) orelse return false;
     if (big_len != 1300 or big[0] != 0 or big[1299] != @as(u8, @intCast(1299 % 251))) return false;
@@ -2957,6 +2996,81 @@ fn selftestM21() bool {
 
     console.print("m21: user status=0 reap={s} pid={d}\n", .{
         @tagName(reaped.outcome), handle.pid,
+    });
+    return true;
+}
+
+/// M22: verify the writable RAM root, the read-only FAT and initramfs mounts,
+/// directory streams, and a userland process tree spawned from the VFS.
+fn selftestM22() bool {
+    if (!vfs.writable("/") or !vfs.creatable("/")) {
+        console.write("m22: root is not writable\n");
+        return false;
+    }
+    if (vfs.count() < 3) {
+        console.print("m22: mounts={d} expected>=3\n", .{vfs.count()});
+        return false;
+    }
+
+    var motd_buffer: [64]u8 = undefined;
+    var motd = vfs.open("/etc/motd") orelse {
+        console.write("m22: /etc/motd missing\n");
+        return false;
+    };
+    const motd_len = motd.readAll(&motd_buffer) orelse return false;
+    if (!std.mem.eql(u8, motd_buffer[0..motd_len], "welcome to zig-kernel\n")) {
+        console.write("m22: /etc/motd contents differ\n");
+        return false;
+    }
+
+    if (vfs.open("/fat/HELLO.TXT") == null) {
+        console.write("m22: /fat/HELLO.TXT missing\n");
+        return false;
+    }
+    if (vfs.open("/initramfs/HELLO.TXT") == null) {
+        console.write("m22: /initramfs/HELLO.TXT missing\n");
+        return false;
+    }
+    for ([_][]const u8{ "/bin/init", "/bin/sh", "/bin/ls", "/bin/cat", "/bin/m22test" }) |path| {
+        if (vfs.open(path) == null) {
+            console.print("m22: missing applet {s}\n", .{path});
+            return false;
+        }
+    }
+
+    var file = vfs.open("/bin/m22test") orelse return false;
+    const size: usize = @intCast(file.entry.size);
+    if (size == 0 or size > 64 * 1024) return false;
+
+    const image = heap.alloc(size, 16) orelse return false;
+    defer heap.free(image, size);
+    if (file.readAll(image[0..size]) == null) return false;
+
+    const handle = process.spawn(image[0..size], .{
+        .name = "m22-user",
+        .argv = &m22_argv,
+    }) catch |err| {
+        console.print("m22: spawn failed: {s}\n", .{@errorName(err)});
+        return false;
+    };
+
+    const result = process.wait(handle, m22_wait_timeout_ms);
+    if (result.outcome != .exited or result.status != 0) {
+        console.print("m22: user outcome={s} status={d}\n", .{
+            @tagName(result.outcome), result.status,
+        });
+        _ = process.reap(handle);
+        return false;
+    }
+
+    const reaped = process.reap(handle);
+    if (reaped.outcome != .reaped or reaped.status != 0) return false;
+
+    const stats = process.stats();
+    if (stats.slots != 0 or stats.live != 0) return false;
+
+    console.print("m22: root mounts={d} applet_bytes={d} status=0 reap={s} pid={d}\n", .{
+        vfs.count(), size, @tagName(reaped.outcome), handle.pid,
     });
     return true;
 }

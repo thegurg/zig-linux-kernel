@@ -1,12 +1,14 @@
 # Storage, filesystems, and initramfs
 
-**Purpose:** describe the M18 storage path: PCI discovery, the legacy virtio-blk
-polling driver, the block interface, the read-only FAT driver, the minimal VFS,
-and the Limine-module initramfs reader.
+**Purpose:** describe the storage path: PCI discovery, the legacy virtio-blk
+polling driver, the block interface, the writable RAM root, the VFS, the
+read-only FAT driver, and the Limine-module initramfs reader.
 
 **Implementation status:** M18 is **IMPLEMENTED** for the polling path, FAT16,
-FAT32, the VFS, and the tar initramfs. Modern virtio, MSI-X, filesystem writes,
-and FAT12 are **PLANNED** or **DEFERRED** as noted below.
+FAT32, the VFS, and the tar initramfs; M22 adds an **IMPLEMENTED** writable
+in-memory root at `/` with the userland installed at boot. Modern virtio, MSI-X,
+on-disk FAT writes, persistence, and FAT12 are **PLANNED** or **DEFERRED** as
+noted below.
 
 ## Status at a glance
 
@@ -26,6 +28,8 @@ and FAT12 are **PLANNED** or **DEFERRED** as noted below.
 | FAT12 | **PLANNED** | Rejected as `UnsupportedFat12`. |
 | FAT writes, create, delete, rename | **PLANNED** | The driver is read-only. |
 | Minimal mount table and file reads | **IMPLEMENTED** | [`src/fs/vfs.zig`](../../src/fs/vfs.zig) |
+| Writable in-memory root at `/` | **IMPLEMENTED** | [`src/fs/ramfs.zig`](../../src/fs/ramfs.zig) |
+| VFS writes, create, mkdir, unlink, truncate, `getdents` | **IMPLEMENTED** | [`src/fs/vfs.zig`](../../src/fs/vfs.zig) |
 | ustar/PAX-compatible tar reads | **IMPLEMENTED** | [`src/fs/tar.zig`](../../src/fs/tar.zig) |
 | Limine-module initramfs | **IMPLEMENTED** | [`src/initramfs.zig`](../../src/initramfs.zig) |
 | Shared storage bring-up | **IMPLEMENTED** | [`src/storage.zig`](../../src/storage.zig) |
@@ -50,17 +54,25 @@ The sequence is:
    (`vendor 0x1af4`, device `0x1001`), enables I/O and bus-master access, resets
    the device, negotiates zero guest features, allocates one physically
    contiguous virtqueue, and sets `DRIVER_OK`.
-3. `fat.mount()` reads sector 0 through the block interface, validates the BPB,
-   and records the FAT type and data-region geometry.
-4. `vfs.mount("/", fat.vfsBackend(&volume))` exposes the FAT files.
-5. `initramfs.find()` reads the Limine module response, and the tar archive is
-   mounted at `/initramfs`.
-6. In the selftest, `process.spawn()` loads `INIT.ELF` from the FAT volume
+3. `vfs.reset()` and `ramfs.reset()` start a fresh writable table, then
+   `vfs.mount("/", ramfs.backend())` makes it the root.
+4. `/fat` and `/initramfs` are created as real root directories so listings
+   show the mount points.
+5. `installUserland()` writes the multicall `m22.elf` image to `/bin/init`,
+   `/bin/sh`, `/bin/ls`, `/bin/cat`, and `/bin/m22test`, plus `/etc/motd` and
+   `/README`.
+6. `initramfs.find()` reads the Limine module response, and the tar archive is
+   mounted read-only at `/initramfs`.
+7. `fat.mount()` reads sector 0 through the block interface, validates the BPB,
+   and records the FAT type and data-region geometry; the volume is mounted
+   read-only at `/fat`.
+8. In the M18 selftest, `process.spawn()` loads `INIT.ELF` from the FAT volume
    through the same process model used by M17.
 
 A machine without a legacy virtio-blk device still boots; `storage.init`
-reports `virtio=0` and leaves the VFS empty. This keeps the storage stack from
-becoming a boot prerequisite before there is a userland that depends on it.
+reports `virtio=0`, keeps the writable RAM root, and simply omits `/fat`. This
+keeps the storage stack from becoming a boot prerequisite, and the userland is
+always available because it lives in the root.
 
 ## PCI
 
@@ -158,18 +170,43 @@ entry token. FAT itself never allocates.
 ## VFS
 
 The VFS is a fixed eight-entry mount table. A backend provides `open` and
-`read` function pointers, and a `File` carries the backend pointer, an opaque
-entry, and a caller-owned offset. Opening does not allocate and a `File` can be
-copied without invalidating anything.
+`read` function pointers plus optional `write`, `create`, `unlink`, `truncate`,
+and `readdir` hooks. A `File` carries the backend pointer, an entry with an
+explicit kind (`.file` or `.directory`), and a caller-owned offset. Opening does
+not allocate and a `File` can be copied without invalidating anything.
 
-Mount matching uses the longest matching prefix. `/` and `/initramfs` therefore
-coexist, and `/initramfs/HELLO.TXT` reaches the tar archive while
-`/HELLO.TXT` reaches FAT. This is intentionally not a POSIX VFS: there are no
-inodes, permissions, directory streams, writes, or `..` resolution.
+Mount matching uses the longest matching prefix. `/`, `/fat`, and `/initramfs`
+therefore coexist: `/initramfs/HELLO.TXT` reaches the tar archive,
+`/fat/HELLO.TXT` reaches FAT, and `/bin/sh` reaches the writable root. This is
+intentionally not a POSIX VFS: there are no inodes, permissions, `..`
+resolution, or hard links.
 
-The mount table is written once during boot and is not locked. That is safe for
-the current single-threaded mount/read use; concurrent mounts are not supported
-(see [technical debt](../development/technical-debt.md)).
+`vfs.writable`, `vfs.creatable`, and `vfs.removable` report whether the
+longest-prefix backend supplies the required hook, so read-only volumes return
+`EROFS` cleanly. The mount table is written during boot and is not locked; it
+is not re-read concurrently with user activity in the current design. See
+[technical debt](../development/technical-debt.md).
+
+## Writable RAM root
+
+[`src/fs/ramfs.zig`](../../src/fs/ramfs.zig) is a flat table of canonical
+absolute paths. Directories are explicit nodes, but a child's parent is derived
+from the path, so there are no inode blocks, link counts, or persistent
+metadata. Limits are deliberately small and fixed:
+
+| Limit | Value |
+| --- | --- |
+| Nodes | 64 |
+| Path length | 128 bytes |
+| Path component | 63 bytes |
+| File size | 64 KiB |
+
+File contents are heap-allocated buffers that grow on demand. Create, write,
+append, truncate, unlink, and `readdir` are all bounded; an allocation failure
+surfaces as a short write or a failed create rather than a panic. `unlink`
+refuses a non-empty directory with `ENOTEMPTY`. The table is protected by one
+IRQ-safe lock and is reset on `storage.init`, so the userland and `/tmp`
+contents are rebuilt on every boot.
 
 ## Initramfs
 
@@ -214,12 +251,21 @@ The M18 selftest asserts:
 - sector 0 has the FAT boot signature and `ZIGKERNL` OEM name;
 - a pattern written to the final sector reads back identically;
 - the FAT16 volume mounts with 8123 clusters;
-- `/HELLO.TXT`, `/SUB/NESTED.TXT`, and the 1300-byte `/BIG.BIN` read through
-  the VFS;
+- `/fat/HELLO.TXT`, `/fat/SUB/NESTED.TXT`, and the 1300-byte `/fat/BIG.BIN`
+  read through the VFS;
 - the Limine-module tar contains `HELLO.TXT` with different contents from the
   FAT file, and `/initramfs/HELLO.TXT` resolves through the longest-prefix mount;
 - `INIT.ELF` loads from FAT, runs, exits 42, and is reaped with an empty process
   table.
+
+The M22 selftest additionally checks:
+
+- the root mounts count is three (`/`, `/fat`, `/initramfs`) and the root is
+  writable;
+- create, write, read, stat, append, truncate, `getdents`, and unlink work under
+  `/tmp`;
+- a write to `/fat` still returns `EROFS`;
+- `/bin/cat` and `/bin/ls` are loaded from the RAM root through `spawn`/`wait`.
 
 Host unit tests build FAT16 and FAT32 images in memory and cover mounting,
 short-name lookup, subdirectories, multi-cluster reads, offsets, the boot
@@ -232,9 +278,10 @@ signature check, tar lookup/checksum rejection, and VFS longest-prefix matching.
   device ID and no legacy device.
 - FAT is read-only; FAT12 is rejected; sector size must be 512 bytes; `..` is
   not resolved; reads restart the cluster walk instead of caching.
-- The VFS has no permissions, directory streams, writes, or concurrent mount
-  support.
-- `INIT.ELF` is loaded from FAT but the ring-3 syscall ABI is still the M16
-  test ABI; there is no `open`/`read` syscall yet.
+- The writable root is in memory and is lost on reboot; it is flat and limited
+  to 64 nodes and 64 KiB per file. There is no persistence, rename, or link
+  count, and on-disk FAT writes are not implemented.
+- The VFS has no permissions or concurrent mount support; directory entries are
+  explicit nodes in the RAM root but not in FAT or tar.
 - The test disk image is generated per run and is not a general-purpose image
   builder.

@@ -10,6 +10,7 @@ test {
     _ = @import("limine.zig");
     _ = @import("fs/block.zig");
     _ = @import("fs/fat.zig");
+    _ = @import("fs/ramfs.zig");
     _ = @import("fs/tar.zig");
     _ = @import("fs/vfs.zig");
     _ = @import("net/arp.zig");

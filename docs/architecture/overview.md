@@ -3,9 +3,9 @@
 **Purpose:** describe what zig-kernel is, the constraints it is built under,
 which milestones are implemented, and how the source tree is organized.
 
-**Implementation status:** M0-M21 are implemented and validated through the
-QEMU test flow. M22 is planned. See the per-subsystem documents for the exact
-status of individual features.
+**Implementation status:** M0-M22 are implemented and validated through the
+QEMU test flow. See the per-subsystem documents for the exact status of
+individual features.
 
 ## Project facts
 
@@ -16,7 +16,7 @@ status of individual features.
 | Boot path | Limine 12.9.4, UEFI, Limine boot protocol base revision 3 | [`src/limine.zig`](../../src/limine.zig) |
 | Kernel base | `0xffffffff80000000` (higher half) | [`linker.ld`](../../linker.ld) |
 | Default build | `ReleaseSafe` with LLVM (`exe.use_llvm = true`) | [`build.zig`](../../build.zig) |
-| Current version string | `0.21.0-m21` | [`src/main.zig`](../../src/main.zig) |
+| Current version string | `0.22.0-m22` | [`src/main.zig`](../../src/main.zig) |
 | Primary test platform | QEMU with KVM when available, TCG as fallback | [`tools/run.sh`](../../tools/run.sh) |
 
 ## Design constraints
@@ -69,7 +69,8 @@ status of individual features.
 | M18 | Legacy PCI enumeration, legacy virtio-blk polling, sector block layer, read-only FAT16/FAT32, longest-prefix VFS, Limine-module tar initramfs, generated disk image | **IMPLEMENTED** (MSI-X and modern virtio are **PLANNED**) |
 | M19 | Legacy virtio-net polling, Ethernet/ARP/IPv4/ICMP/UDP, loopback, fixed UDP socket table, DNS client and deterministic test stub | **IMPLEMENTED** (TCP, DHCP, MSI-X, and socket syscalls are **PLANNED**) |
 | M20 | Serial shell, panic stack unwinding and per-CPU dump, lock-free cross-CPU NMI watchdog, opt-in ready-task migration, failure injection for PMM/VMM/heap, sustained mixed stress | **IMPLEMENTED** (NMI delivery, migration, and stress checks skip on a single CPU) |
-| M21 | Process-facing syscalls: per-task file descriptors over the VFS, `fstat`/`stat`/`lseek`, growable `brk` heap, anonymous private `mmap`, shared ring-3 ABI header, and a freestanding Zig userland test program | **IMPLEMENTED** (VFS writes remain **PLANNED**; write-mode opens return `EROFS`) |
+| M21 | Process-facing syscalls: per-task file descriptors over the VFS, `fstat`/`stat`/`lseek`, growable `brk` heap, anonymous private `mmap`, shared ring-3 ABI header, and a freestanding Zig userland test program | **IMPLEMENTED** |
+| M22 | Writable RAM filesystem root, read-only FAT/initramfs mounts, VFS write/create/mkdir/unlink/truncate/readdir hooks, `getdents`/`spawn`/`wait` syscalls, blocking console input, and a multicall Zig userland with an interactive shell | **IMPLEMENTED** (the RAM root is volatile; on-disk writes, `fork`/`exec`, and pipes are **PLANNED**) |
 
 Detailed milestone behavior is documented in the subsystem pages:
 [memory](memory.md), [CPU and interrupts](cpu-interrupts.md),
@@ -92,7 +93,7 @@ _start -> kernel stack -> kmain
     +-- SMP init (Limine MP request)
     +-- LAPIC/x2APIC init, scheduler init, time init and timer calibration, TLB-shootdown hook
     +-- normal boot: start APs -> per-CPU scheduler idle -> TSC sync
-    +-- normal boot: create the serial shell task on CPU 0
+    +-- normal boot: RAMFS root + userland, spawn /bin/init -> /bin/sh on CPU 0
     +-- selftest / fault-test / fallback-boot / panic-test variant
     |
     v
@@ -107,8 +108,10 @@ user task: private low-half PML4 + shared high half -> iretq to ring 3
            int 0x80 -> swapgs -> syscall dispatcher -> validated user copy
            fd table -> VFS/console; brk/mmap -> zero-filled user pages
 userland:  freestanding Zig + asm shim -> ET_EXEC -> process.spawn -> wait/reap
-storage:   PCI -> legacy virtio-blk polling -> block layer
-           -> FAT16/FAT32 + VFS; Limine module -> tar -> VFS
+           multicall m22.elf -> init -> sh/ls/cat -> interactive serial shell
+storage:   RAMFS at / -> /bin + /etc + /tmp; VFS write/create/readdir hooks
+           PCI -> legacy virtio-blk polling -> block layer -> FAT16/FAT32 at /fat
+           Limine module -> tar -> /initramfs
            (storage.zig calls this sequence from both boot and the M18 test)
 network:   PCI -> legacy virtio-net polling -> ARP/IPv4/ICMP/UDP
            -> loopback + fixed UDP sockets + DNS
@@ -129,7 +132,7 @@ shootdown after releasing the page-table lock.
 | --- | --- |
 | [`boot/limine.conf`](../../boot/limine.conf) | Limine menu and kernel path. |
 | [`linker.ld`](../../linker.ld) | Higher-half layout and page-aligned `PT_LOAD` segments. |
-| [`src/main.zig`](../../src/main.zig) | `_start`, `kmain`, panic, boot sequence, and M1c-M21 self-tests. |
+| [`src/main.zig`](../../src/main.zig) | `_start`, `kmain`, panic, boot sequence, and M1c-M22 self-tests. |
 | [`src/diagnostics.zig`](../../src/diagnostics.zig) | Panic frame-pointer stack walk and lock-free per-CPU dump written directly to COM1. |
 | [`src/shell.zig`](../../src/shell.zig) | Serial shell command dispatcher, scripted test driver, and interactive COM1 task. |
 | [`src/watchdog.zig`](../../src/watchdog.zig) | Lock-free NMI counters and LAPIC NMI delivery. |
@@ -138,22 +141,26 @@ shootdown after releasing the page-table lock.
 | [`src/console.zig`](../../src/console.zig) | Framebuffer text console with serial mirroring. |
 | [`src/font.zig`](../../src/font.zig) | 8x16 bitmap font. |
 | [`src/sched.zig`](../../src/sched.zig) | Per-CPU scheduler, priorities, deadline heaps, join, user-task creation, wait queues, mutex/condition, FPU state, idle tasks, IPIs, TLB shootdown. |
-| [`src/syscall.zig`](../../src/syscall.zig) | `int 0x80` ABI, saved-register layout, syscall dispatcher, user-pointer validation, `brk`/`mmap`. |
+| [`src/syscall.zig`](../../src/syscall.zig) | `int 0x80` ABI, saved-register layout, syscall dispatcher, user-pointer validation, file/directory syscalls, `spawn`/`wait`, `brk`/`mmap`. |
 | [`src/fd.zig`](../../src/fd.zig) | Per-task file descriptor table over the VFS and console, with read/write/close semantics. |
-| [`src/user_abi.zig`](../../src/user_abi.zig) | Shared ring-3 syscall numbers, flags, error values, `Stat`, and user heap/mmap layout. |
+| [`src/user_abi.zig`](../../src/user_abi.zig) | Shared ring-3 syscall numbers, flags, error values, `Stat`/`Dirent`, spawn limits, and user heap/mmap layout. |
 | [`src/process.zig`](../../src/process.zig) | Process table, `spawn`/`wait`/`reap`, exit-status storage, and generation-tagged handles. |
 | [`src/user.zig`](../../src/user.zig) | General `ET_EXEC` ELF64 loader, W^X mappings, `argv`/`envp` stack builder, user virtual layout, and image teardown. |
 | [`src/user/m21.zig`](../../src/user/m21.zig) | Freestanding Zig userland program that exercises the M21 syscall ABI from ring 3. |
 | [`src/user/m21_start.S`](../../src/user/m21_start.S) | M21 entry point and C-ABI-to-`int 0x80` syscall shim. |
 | [`src/user/m21.ld`](../../src/user/m21.ld) | Multi-segment RX/RO/RW layout for the Zig userland fixture. |
+| [`src/user/m22.zig`](../../src/user/m22.zig) | Multicall userland (`init`, `sh`, `ls`, `cat`, `m22test`) and the M22 checks. |
+| [`src/user/m22_start.S`](../../src/user/m22_start.S) | M22 entry point and C-ABI-to-`int 0x80` syscall shim. |
+| [`src/user/m22.ld`](../../src/user/m22.ld) | Multi-segment RX/RO/RW layout for the M22 multicall image. |
 | [`src/drivers/pci.zig`](../../src/drivers/pci.zig) | Legacy PCI configuration-space access, enumeration, BAR decoding, capability walk. |
 | [`src/drivers/virtio_blk.zig`](../../src/drivers/virtio_blk.zig) | Legacy virtio-blk split queue, polling completion, read/write sector transfer. |
 | [`src/fs/block.zig`](../../src/fs/block.zig) | Sector block-device interface with range validation. |
 | [`src/fs/fat.zig`](../../src/fs/fat.zig) | Read-only FAT16/FAT32, short and VFAT long names, cluster chains. |
-| [`src/fs/vfs.zig`](../../src/fs/vfs.zig) | Fixed mount table, longest-prefix matching, stateless file reads. |
+| [`src/fs/vfs.zig`](../../src/fs/vfs.zig) | Fixed mount table, longest-prefix matching, file/directory entries, stateless reads, and optional write/create/readdir hooks. |
+| [`src/fs/ramfs.zig`](../../src/fs/ramfs.zig) | Writable in-memory root with files, directories, create/write/truncate/unlink/readdir. |
 | [`src/fs/tar.zig`](../../src/fs/tar.zig) | Read-only ustar reader with checksum validation. |
 | [`src/initramfs.zig`](../../src/initramfs.zig) | Limine-module discovery and archive slice. |
-| [`src/storage.zig`](../../src/storage.zig) | Shared bring-up: PCI enumeration, virtio-blk, FAT at `/`, initramfs at `/initramfs`, with a non-fatal status summary. |
+| [`src/storage.zig`](../../src/storage.zig) | Shared bring-up: RAMFS at `/` with the userland installed, initramfs at `/initramfs`, FAT at `/fat`, and a non-fatal status summary. |
 | [`src/network.zig`](../../src/network.zig) | Shared bring-up: legacy virtio-net and static IPv4 configuration, with a non-fatal status summary. |
 | [`src/drivers/virtio_net.zig`](../../src/drivers/virtio_net.zig) | Legacy virtio-net RX/TX split queues, MAC negotiation, polling frame receive and transmit. |
 | [`src/net/net.zig`](../../src/net/net.zig) | Frame dispatch, ARP cache, IPv4 routing to the gateway, loopback, UDP sockets, and DNS client. |
@@ -178,7 +185,7 @@ shootdown after releasing the page-table lock.
 | [`src/arch/x86_64/qemu.zig`](../../src/arch/x86_64/qemu.zig) | `isa-debug-exit` helper. |
 | [`src/test_root.zig`](../../src/test_root.zig) | Host-side unit-test root. |
 | [`tools/run.sh`](../../tools/run.sh) | Build the ESP directory and launch QEMU. |
-| [`tools/build-user.sh`](../../tools/build-user.sh) | Regenerate the checked-in `src/user/demo.elf`, `src/user/proc.elf`, and Zig-built `src/user/m21.elf` fixtures. |
+| [`tools/build-user.sh`](../../tools/build-user.sh) | Regenerate the checked-in `src/user/demo.elf`, `src/user/proc.elf`, and Zig-built `m21.elf`/`m22.elf` fixtures. |
 | [`tools/genfont.py`](../../tools/genfont.py) | Regenerate `src/font.zig` from a system font. |
 | [`third_party/limine/`](../../third_party/limine) | Vendored Limine UEFI binary and notices. |
 

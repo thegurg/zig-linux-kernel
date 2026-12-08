@@ -9,3 +9,4 @@ __pycache__/
 !src/user/demo.elf
 !src/user/proc.elf
 !src/user/m21.elf
+!src/user/m22.elf

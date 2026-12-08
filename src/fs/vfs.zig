@@ -1,23 +1,34 @@
 //! Minimal mount table and file API used by the kernel's filesystem backends.
 //!
-//! A backend is two function pointers: `open` resolves a path relative to the
-//! mount point, and `read` copies bytes from an opaque entry token. Files are
-//! stateless apart from a caller-owned offset, so `open` does not allocate and a
-//! `File` value can be copied freely.
+//! A backend resolves paths relative to its mount point and exposes read,
+//! optional write, create/unlink, truncate, and directory-iteration hooks.
+//! Files are stateless apart from a caller-owned offset, so `open` does not
+//! allocate and a `File` value can be copied freely.
 //!
-//! Mount matching uses the longest matching prefix, so `/` (the FAT root) and
-//! `/initramfs` (a tar archive) can coexist. This is intentionally not a POSIX
-//! VFS: there are no inodes, permissions, writes, or directory streams yet.
+//! Mount matching uses the longest matching prefix, so `/` (the writable RAM
+//! root), `/fat` (the read-only FAT volume), and `/initramfs` (a tar archive)
+//! can coexist. This is intentionally not a POSIX VFS: there are no inodes,
+//! permissions, link counts, or concurrent mount updates.
 
 const std = @import("std");
 
 pub const max_mounts = 8;
 pub const max_prefix = 32;
 
+pub const Kind = enum(u8) { file, directory };
+
 pub const Entry = struct {
-    /// Backend-private identity for the file.
+    /// Backend-private identity for the file or directory.
     token: u64,
     size: u64,
+    kind: Kind = .file,
+};
+
+/// One directory entry returned by `readdir`. `name` is written by the backend
+/// into the caller's buffer; `name_len` is the number of valid bytes.
+pub const DirEntry = struct {
+    name_len: usize,
+    kind: Kind,
 };
 
 pub const Backend = struct {
@@ -27,6 +38,16 @@ pub const Backend = struct {
     /// Optional write path. Read-only backends leave this null; the file
     /// descriptor layer reports `EROFS` instead of silently dropping data.
     write_fn: ?*const fn (context: *anyopaque, entry: Entry, offset: u64, buffer: []const u8) usize = null,
+    /// Optional creation path. Backends that cannot create files leave this
+    /// null; `vfs.create` then fails and the syscall layer reports `EROFS`.
+    create_fn: ?*const fn (context: *anyopaque, path: []const u8, kind: Kind) ?Entry = null,
+    /// Optional removal path. Directories must be empty before removal.
+    unlink_fn: ?*const fn (context: *anyopaque, path: []const u8) bool = null,
+    /// Optional truncate-to-zero path used by `O_TRUNC`.
+    truncate_fn: ?*const fn (context: *anyopaque, entry: Entry) bool = null,
+    /// Optional directory iteration. `index` starts at zero; the backend writes
+    /// the next entry name into `name` and returns its length and kind.
+    readdir_fn: ?*const fn (context: *anyopaque, entry: Entry, index: u32, name: []u8) ?DirEntry = null,
 };
 
 pub const File = struct {
@@ -35,6 +56,7 @@ pub const File = struct {
     offset: u64 = 0,
 
     pub fn read(self: *File, buffer: []u8) usize {
+        if (self.entry.kind == .directory) return 0;
         if (self.offset >= self.entry.size or buffer.len == 0) return 0;
         const wanted: usize = @intCast(@min(@as(u64, buffer.len), self.entry.size - self.offset));
         const bytes = self.backend.read_fn(self.backend.context, self.entry, self.offset, buffer[0..wanted]);
@@ -60,11 +82,32 @@ pub const File = struct {
     /// caller checks `writable` first so it can report a precise error.
     pub fn write(self: *File, buffer: []const u8) usize {
         const write_fn = self.backend.write_fn orelse return 0;
-        if (buffer.len == 0) return 0;
+        if (self.entry.kind == .directory or buffer.len == 0) return 0;
         const bytes = write_fn(self.backend.context, self.entry, self.offset, buffer);
         self.offset += bytes;
         if (self.offset > self.entry.size) self.entry.size = self.offset;
         return bytes;
+    }
+
+    pub fn isDirectory(self: *const File) bool {
+        return self.entry.kind == .directory;
+    }
+
+    /// Reset the file size to zero when the backend supports it.
+    pub fn truncate(self: *File) bool {
+        const truncate_fn = self.backend.truncate_fn orelse return false;
+        if (self.entry.kind == .directory) return false;
+        if (!truncate_fn(self.backend.context, self.entry)) return false;
+        self.entry.size = 0;
+        self.offset = 0;
+        return true;
+    }
+
+    /// Read the `index`-th directory entry into `name`.
+    pub fn readdir(self: *const File, index: u32, name: []u8) ?DirEntry {
+        if (self.entry.kind != .directory) return null;
+        const readdir_fn = self.backend.readdir_fn orelse return null;
+        return readdir_fn(self.backend.context, self.entry, index, name);
     }
 };
 
@@ -127,11 +170,64 @@ pub fn exists(path: []const u8) bool {
     return open(path) != null;
 }
 
+/// Create a file or directory through the mount's backend. Returns the new
+/// file on success, or null when the path is invalid or the backend is
+/// read-only.
+pub fn create(path: []const u8, kind: Kind) ?File {
+    const routed = route(path) orelse return null;
+    const create_fn = routed.backend.create_fn orelse return null;
+    const entry = create_fn(routed.backend.context, routed.relative, kind) orelse return null;
+    return .{ .backend = routed.backend, .entry = entry };
+}
+
+pub fn mkdir(path: []const u8) bool {
+    const routed = route(path) orelse return false;
+    const create_fn = routed.backend.create_fn orelse return false;
+    _ = create_fn(routed.backend.context, routed.relative, .directory) orelse return false;
+    return true;
+}
+
+pub fn unlink(path: []const u8) bool {
+    const routed = route(path) orelse return false;
+    const unlink_fn = routed.backend.unlink_fn orelse return false;
+    return unlink_fn(routed.backend.context, routed.relative);
+}
+
+/// True when the mount that owns `path` can store file data.
+pub fn writable(path: []const u8) bool {
+    const routed = route(path) orelse return false;
+    return routed.backend.write_fn != null;
+}
+
+/// True when the mount that owns `path` can create files or directories.
+pub fn creatable(path: []const u8) bool {
+    const routed = route(path) orelse return false;
+    return routed.backend.create_fn != null;
+}
+
+/// True when the mount that owns `path` can remove entries.
+pub fn removable(path: []const u8) bool {
+    const routed = route(path) orelse return false;
+    return routed.backend.unlink_fn != null;
+}
+
 const Resolved = struct {
     file: File,
 };
 
+const Route = struct {
+    backend: *const Backend,
+    /// Path relative to the mount point, without a leading separator.
+    relative: []const u8,
+};
+
 fn resolve(path: []const u8) ?Resolved {
+    const routed = route(path) orelse return null;
+    const entry = routed.backend.open_fn(routed.backend.context, routed.relative) orelse return null;
+    return .{ .file = .{ .backend = routed.backend, .entry = entry } };
+}
+
+fn route(path: []const u8) ?Route {
     if (path.len == 0 or path[0] != '/') return null;
 
     var best: ?*Mount = null;
@@ -147,12 +243,8 @@ fn resolve(path: []const u8) ?Resolved {
     }
 
     const chosen = best orelse return null;
-    var relative = path[chosen.prefix_len..];
-    relative = std.mem.trimStart(u8, relative, "/");
-    if (relative.len == 0) return null;
-
-    const entry = chosen.backend.open_fn(chosen.backend.context, relative) orelse return null;
-    return .{ .file = .{ .backend = &chosen.backend, .entry = entry } };
+    const relative = std.mem.trimStart(u8, path[chosen.prefix_len..], "/");
+    return .{ .backend = &chosen.backend, .relative = relative };
 }
 
 fn prefixMatches(path: []const u8, prefix: []const u8) bool {

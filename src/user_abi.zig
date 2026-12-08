@@ -17,19 +17,32 @@ pub const sys_lseek: u64 = 10;
 pub const sys_brk: u64 = 11;
 pub const sys_mmap: u64 = 12;
 pub const sys_stat: u64 = 13;
+pub const sys_getdents: u64 = 14;
+pub const sys_mkdir: u64 = 15;
+pub const sys_unlink: u64 = 16;
+pub const sys_spawn: u64 = 17;
+pub const sys_wait: u64 = 18;
 
 pub const error_badsys: i64 = -1;
 pub const error_noent: i64 = -2;
 pub const error_io: i64 = -5;
+pub const error_2big: i64 = -7;
+pub const error_noexec: i64 = -8;
 pub const error_badf: i64 = -9;
+pub const error_child: i64 = -10;
+pub const error_again: i64 = -11;
 pub const error_nomem: i64 = -12;
 pub const error_acces: i64 = -13;
 pub const error_fault: i64 = -14;
+pub const error_exist: i64 = -17;
+pub const error_notdir: i64 = -20;
+pub const error_isdir: i64 = -21;
 pub const error_inval: i64 = -22;
 pub const error_mfile: i64 = -24;
 pub const error_rofs: i64 = -30;
 pub const error_nametoolong: i64 = -36;
 pub const error_nosys: i64 = -38;
+pub const error_notempty: i64 = -39;
 
 pub const open_read_only: u32 = 0;
 pub const open_write_only: u32 = 1;
@@ -56,6 +69,7 @@ pub const stderr: u32 = 2;
 
 pub const stat_kind_file: u32 = 1;
 pub const stat_kind_console: u32 = 2;
+pub const stat_kind_directory: u32 = 3;
 
 /// File metadata returned by `fstat` and `stat`. Kept to 16 bytes so the
 /// userland layout is stable and easy to check.
@@ -65,8 +79,23 @@ pub const Stat = extern struct {
     pad: u32,
 };
 
+/// Header written by `getdents` before each variable-length name. The name
+/// follows immediately and the whole record is padded to an 8-byte boundary.
+pub const Dirent = extern struct {
+    ino: u64,
+    kind: u32,
+    name_len: u32,
+
+    pub fn size(self: Dirent) usize {
+        return (16 + self.name_len + 7) & ~@as(usize, 7);
+    }
+};
+
 pub const max_path = 128;
 pub const max_fds = 16;
+pub const max_args = 8;
+pub const max_arg_len = 64;
+pub const max_spawn_image = 64 * 1024;
 
 /// Per-process user virtual ranges. The ELF loader keeps code and data low;
 /// the heap and anonymous-mapping windows live between the image and the

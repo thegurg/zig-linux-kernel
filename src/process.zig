@@ -168,11 +168,10 @@ pub fn wait(handle: Handle, timeout_ms: u64) WaitResult {
             return .{ .outcome = .timeout, .status = 0 };
         }
 
-        if (timeout_ms == 0) {
-            sched.yield();
-        } else {
-            sched.sleepMs(1);
-        }
+        // Sleep between checks so this CPU can reach its idle task and keep
+        // taking timer interrupts. A busy `yield` here runs with interrupts
+        // disabled (the caller is inside a syscall), which starves timers.
+        sched.sleepMs(1);
     }
 }
 

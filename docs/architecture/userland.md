@@ -1,12 +1,12 @@
 # Userland and syscalls
 
 **Purpose:** describe the ring-3 syscall ABI, the per-task file-descriptor
-layer, user heap and anonymous mappings, and the freestanding Zig userland
-program introduced in M21.
+layer, directory streams, process creation and waiting, user heap and anonymous
+mappings, and the freestanding multicall Zig userland introduced in M22.
 
-**Implementation status:** M21 is **IMPLEMENTED** and exercised by the QEMU
-smoke test. File writes, directory streams, `fork`/`exec`, `munmap`, file-backed
-`mmap`, and a general userland runtime are **PLANNED**.
+**Implementation status:** M21 and M22 are **IMPLEMENTED** and exercised by the
+QEMU smoke test and an interactive serial shell. `fork`/`exec`, pipes, signals,
+`munmap`, file-backed `mmap`, and a general userland runtime remain **PLANNED**.
 
 ## Entry and register convention
 
@@ -49,10 +49,17 @@ rejects kernel tasks with `EINVAL`. Every pointer is copied through
 | 11 | `brk` | `address` | Current break |
 | 12 | `mmap` | `addr, length, prot, flags, fd, offset` | Base address |
 | 13 | `stat` | `path, stat_out` | 0 |
+| 14 | `getdents` | `fd, buf, count` | Bytes written |
+| 15 | `mkdir` | `path` | 0 |
+| 16 | `unlink` | `path` | 0 |
+| 17 | `spawn` | `path, argv, argc` | Encoded process handle |
+| 18 | `wait` | `handle, timeout_ms` | Exit status, or `EAGAIN` on timeout |
 
 Errors are small negative values: `EBADSYS` (-1), `ENOENT` (-2), `EIO` (-5),
-`EBADF` (-9), `ENOMEM` (-12), `EACCES` (-13), `EFAULT` (-14), `EINVAL` (-22),
-`EMFILE` (-24), `EROFS` (-30), `ENAMETOOLONG` (-36), and `ENOSYS` (-38).
+`E2BIG` (-7), `ENOEXEC` (-8), `EBADF` (-9), `ECHILD` (-10), `EAGAIN` (-11),
+`ENOMEM` (-12), `EACCES` (-13), `EFAULT` (-14), `EEXIST` (-17), `ENOTDIR` (-20),
+`EISDIR` (-21), `EINVAL` (-22), `EMFILE` (-24), `EROFS` (-30),
+`ENAMETOOLONG` (-36), `ENOSYS` (-38), and `ENOTEMPTY` (-39).
 
 `read` and `write` copy through a 256-byte kernel buffer, so a large request is
 split into several backend calls and a partial transfer is reported as the
@@ -66,7 +73,7 @@ slot reset. User tasks start with:
 
 | Descriptor | Kind |
 | --- | --- |
-| 0 | Console input (currently EOF) |
+| 0 | Console input (blocking) |
 | 1 | Console output |
 | 2 | Console output |
 
@@ -75,13 +82,19 @@ descriptor owns its own read/write offset, because `vfs.File` carries the
 offset by value. `close` resets the slot. The table is reset when the task
 finishes, so an exiting process cannot leak descriptors.
 
-The console is writable and the VFS is not: a write to a regular file returns
-`EROFS` unless the backend supplies a write function. `fd.Table.write` checks
-`vfs.File.writable()` before calling the backend, so a read-only mount fails
-loudly instead of silently discarding data.
+`fd.Table.read` rejects descriptors opened write-only with `EBADF` and rejects
+directory descriptors with `EISDIR`. Console input is non-blocking at this
+layer: it drains the UART RX buffer and returns zero when no byte is available.
+`handleRead` turns that into blocking behaviour for fd 0 by sleeping 10 ms and
+polling again; regular files keep the usual short-read/EOF semantics.
 
-`fstat` reports `stat_kind_file` or `stat_kind_console`; `stat` resolves a path
-through the VFS. The 16-byte `abi.Stat` layout is:
+Writes are checked symmetrically: a read-only descriptor returns `EBADF`, a
+backend without `write_fn` returns `EROFS`, and a directory returns `EISDIR`.
+Open flags select the access mode, `O_CREAT`, `O_TRUNC`, and `O_APPEND`; create
+and truncate are refused with `EROFS` on read-only mounts.
+
+`fstat` reports `stat_kind_file`, `stat_kind_console`, or `stat_kind_directory`;
+`stat` resolves a path through the VFS. The 16-byte `abi.Stat` layout is:
 
 ```text
 u64 size
@@ -120,48 +133,97 @@ zero-filled, and `RW+NX`. The `prot` argument is accepted but ignored, and
 file-backed mappings, `munmap`, and `mprotect` are not implemented; a
 non-anonymous mapping returns `ENOSYS`.
 
-## VFS write contract
+## Directories and the VFS contract
 
-[`src/fs/vfs.zig`](../../src/fs/vfs.zig) gained an optional backend
-`write_fn`:
+[`src/fs/vfs.zig`](../../src/fs/vfs.zig) carries an explicit entry kind
+(`.file` or `.directory`) and optional backend hooks:
 
 ```zig
-write_fn: ?*const fn (context, entry, offset, buffer) usize = null,
+write_fn, create_fn, unlink_fn, truncate_fn, readdir_fn
 ```
 
-FAT and tar leave it null because both are read-only. `vfs.File.write` updates
-the offset and grows `entry.size` when a backend writes past the old end, so a
-future RAM filesystem can plug in without changing the descriptor layer. The
-kernel does not yet have a writable root, which is why `open` with any write
-flag returns `EROFS`.
+`vfs.File.write/truncate/readdir`, `vfs.create`, `vfs.mkdir`, and `vfs.unlink`
+route to those hooks. A backend that leaves a hook null is read-only for that
+operation; the syscall layer checks `vfs.writable`, `vfs.creatable`, and
+`vfs.removable` first so the caller receives `EROFS` instead of a silent
+failure.
 
-## Zig userland fixture
+[`src/fs/ramfs.zig`](../../src/fs/ramfs.zig) implements all five hooks for the
+writable root. FAT and tar leave them null and remain read-only volumes.
+`getdents` consumes the descriptor offset as a directory index and writes
+`abi.Dirent` headers followed by names padded to eight bytes:
 
-[`src/user/m21.zig`](../../src/user/m21.zig) is a freestanding Zig program
-linked at `0x400000`. It is not a libc: it declares the `syscall` shim, uses the
-shared ABI constants, and provides its own `memcpy`/`memset`/`memmove`/`memcmp`
-because Zig may lower slice operations to those symbols.
+```text
+u64 ino
+u32 kind
+u32 name_len
+u8  name[name_len]
+u8  pad[...]
+```
 
-[`src/user/m21_start.S`](../../src/user/m21_start.S) provides `_start` and the
+`mkdir` creates an explicit directory node, `unlink` removes a file or an empty
+directory, and `stat`/`fstat` report the directory kind. Reads and writes on a
+directory descriptor return `EISDIR`.
+
+## Process control
+
+`spawn` reads an ELF image from the VFS (at most 64 KiB), copies up to eight
+NUL-terminated argument strings of at most 64 bytes each from user memory, and
+starts a joinable scheduler task through [`src/process.zig`](../../src/process.zig).
+The return value encodes a 32-bit pid and a 32-bit generation; `wait` validates
+both parts and returns `ECHILD` for a stale or unknown handle.
+
+`wait` polls the scheduler task state. A finite timeout is capped at 60 seconds;
+a zero timeout waits indefinitely. The wait loop sleeps for one tick between
+checks. Sleeping is important rather than cosmetic: the caller is inside a
+syscall with interrupts disabled, so a busy `yield` loop would keep the CPU
+from reaching its idle task and could starve the timer that must wake a blocked
+child. On success `wait` reaps the process and returns its exit status. Because
+the return value is a plain `i64`, a negative child status is not
+distinguishable from a syscall error.
+
+## Zig userland
+
+[`src/user/m22.zig`](../../src/user/m22.zig) is a freestanding multicall Zig
+program linked at `0x400000`. It is not a libc: it declares the `syscall` shim,
+uses the shared ABI constants, and provides its own
+`memcpy`/`memset`/`memmove`/`memcmp` because Zig may lower slice operations to
+those symbols. It selects an applet from `argv[0]`:
+
+| Applet | Behavior |
+| --- | --- |
+| `init` | Spawns `/bin/sh`, waits, reports the exit status, and restarts the shell. |
+| `sh` | Line-oriented shell with `help`, `echo`, `exit`, `ls`, and `cat`; also supports `sh -c <command>`. |
+| `ls` | Lists a directory through `getdents`, marking directories with `/`. |
+| `cat` | Copies a file to fd 1. |
+| `m22test` | Exercises the RAM root, directory stream, spawn/wait, and read-only mount checks. |
+
+[`src/user/m22_start.S`](../../src/user/m22_start.S) provides `_start` and the
 C-ABI-to-`int 0x80` shim. `_start` aligns the stack, calls `main`, and exits
 through syscall 2. The shim moves `rdi/rsi/rdx/rcx/r8/r9` into
 `rax/rdi/rsi/rdx/r10/r8` and reads the sixth argument from the stack, matching
 the kernel convention.
 
-[`src/user/m21.ld`](../../src/user/m21.ld) places `.text`, `.rodata`, and
+[`src/user/m22.ld`](../../src/user/m22.ld) places `.text`, `.rodata`, and
 `.data`/`.bss` in separate page-aligned `PT_LOAD` segments so the loader can
-apply RX, RO+NX, and RW+NX. The resulting `m21.elf` is checked in and embedded
-with `@embedFile`, like the older assembly fixtures. Regenerate all three
-fixtures with:
+apply RX, RO+NX, and RW+NX. The resulting `m22.elf` is checked in and embedded
+with `@embedFile`, like the older assembly fixture. Regenerate all fixtures
+with:
 
 ```bash
 export PATH=~/.local/opt/toolchain/zig-x86_64-linux-0.17.0:$PATH
 bash tools/build-user.sh
 ```
 
-The script compiles `m21.zig` with `zig build-obj -target x86_64-freestanding`
-and links it with the host `as`/`ld`. `user_abi.zig` is passed as a Zig module
-(`-Mabi=...`) because `@import` cannot escape the root module's directory.
+The script compiles each Zig program with
+`zig build-obj -target x86_64-freestanding` and links it with the host
+`as`/`ld`. `user_abi.zig` is passed as a Zig module (`-Mabi=...`) because
+`@import` cannot escape the root module's directory.
+
+On normal boot the kernel loads `/bin/init` from the RAM root. `init` spawns
+`/bin/sh`, so the serial console becomes an interactive userland shell; if the
+image cannot be loaded or spawned, the kernel falls back to its in-kernel
+shell.
 
 ## Test coverage
 
@@ -170,15 +232,20 @@ the M17 process model, waits up to two seconds, requires exit status 0, reaps
 the process, and checks that the process table is empty again. The user program
 itself performs the detailed checks:
 
-- `open("/HELLO.TXT")`, `fstat` size 15, read and compare the contents, seek to
-  0, re-read, close, and verify the closed descriptor returns `EBADF`;
+- `open("/fat/HELLO.TXT")`, `fstat` size 15, read and compare the contents,
+  seek to 0, re-read, close, and verify the closed descriptor returns `EBADF`;
 - a missing path returns `ENOENT`;
-- `stat("/SUB/NESTED.TXT")` reports size 20;
+- `stat("/fat/SUB/NESTED.TXT")` reports size 20;
 - `brk` grows by two pages, both pages read as zero, and a written pattern reads
   back;
 - anonymous `mmap` returns a page-aligned address above the mapping base, the
   pages are zero-filled, and writes survive a read-back;
-- a write-mode `open` returns `EROFS`.
+- a write-mode `open` returns `EROFS` for the read-only FAT volume.
+
+`selftestM22` spawns `m22.elf` as `m22test` and checks the writable root and
+userland paths. The program creates, writes, reads, stats, appends to, truncates,
+lists, and unlinks `/tmp/...`, verifies that `/fat` still rejects writes, and
+spawns `/bin/cat` and `/bin/ls` through `spawn`/`wait`.
 
 The smoke test asserts the serial markers:
 
@@ -191,22 +258,40 @@ m21: user mmap ok
 m21: user checks passed
 m21: user status=0 reap=reaped pid=...
 selftest: M21 checks passed
+selftest: checking M22 writable root and user shell
+m22: user start
+m22: fs create ok
+m22: fs write ok
+m22: fs read ok
+m22: fs stat ok
+m22: fs append ok
+m22: fs truncate ok
+m22: fs readdir ok
+m22: fs unlink ok
+m22: fs rofs ok
+m22: spawn cat ok
+m22: spawn ls ok
+m22: spawn ok
+m22: checks passed
+m22: root mounts=3 applet_bytes=... status=0 reap=reaped pid=...
+selftest: M22 checks passed
 ```
 
 ## Limitations and planned work
 
-- The VFS is read-only. A writable RAM filesystem and on-disk FAT writes are
-  **PLANNED** for M22.
-- There are no directory streams (`getdents`), permissions, or `chdir`; paths
-  are absolute.
+- The writable root is an in-memory filesystem, so all writes are lost on
+  reboot. FAT writes, persistence, rename, and link counts are **PLANNED**.
+- The RAM filesystem is flat and bounded: 64 nodes, 128-byte paths, 63-byte
+  names, and 64 KiB per file. There are no permissions or `chdir`, and paths are
+  absolute.
 - Descriptors are not inherited because there is no `fork`/`exec`.
 - `brk` does not shrink mappings and `mmap` has no `munmap` or `mprotect`.
 - `mmap` is anonymous-only; file-backed mappings and shared mappings are
   **PLANNED**.
-- Console input returns EOF; a line-oriented shell over the serial port is
-  **PLANNED**.
-- There is no signal, job-control, or thread model.
-- The userland program is a single test image, not a reusable runtime or libc.
+- Console input blocks by polling the UART in 10 ms sleeps rather than by an
+  interrupt-driven TTY or line discipline.
+- There is no signal, job-control, pipe, or thread model.
+- The userland is a small multicall image, not a reusable runtime or libc.
 
 ## Related documentation
 
