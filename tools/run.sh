@@ -207,6 +207,17 @@ if [ "$MODE" != "run" ]; then
            grep -q "welcome to zig-kernel" "$WORK/serial.log" &&
            grep -q "ls: bin/" "$WORK/serial.log" &&
            grep -qE "m22: root mounts=3 applet_bytes=[0-9]+ status=0 reap=reaped pid=[0-9]+" "$WORK/serial.log" &&
+           grep -q "M23 checks passed" "$WORK/serial.log" &&
+           grep -q "m23: user start" "$WORK/serial.log" &&
+           grep -q "m23: pipe roundtrip ok" "$WORK/serial.log" &&
+           grep -q "m23: pipe eof ok" "$WORK/serial.log" &&
+           grep -q "m23: pipe epipe ok" "$WORK/serial.log" &&
+           grep -q "m23: dup2 redirect ok" "$WORK/serial.log" &&
+           grep -q "m23: pipe blocking ok" "$WORK/serial.log" &&
+           grep -q "m23: shell pipeline ok" "$WORK/serial.log" &&
+           grep -q "m23: shell redirection ok" "$WORK/serial.log" &&
+           grep -q "m23: checks passed" "$WORK/serial.log" &&
+           grep -qE "m23: applet_bytes=[0-9]+ status=0 reap=reaped pid=[0-9]+ pipes=0" "$WORK/serial.log" &&
            grep -q "shell: help commands=8" "$WORK/serial.log" &&
            grep -q "shell: mem total_pages=" "$WORK/serial.log" &&
            grep -q "shell: cpus online=" "$WORK/serial.log" &&

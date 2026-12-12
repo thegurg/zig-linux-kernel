@@ -29,6 +29,7 @@ A from-scratch x86_64 kernel written in Zig, booted by [Limine](https://github.c
 - **M20 complete:** a serial shell (`help`, `ps`, `mem`, `cpus`, `time`, `pci`, `mounts`, `net`), panic diagnostics with a frame-pointer stack walk and per-CPU dump, a lock-free NMI watchdog delivered through the LAPIC, idle-CPU migration of opt-in ready tasks, test-only failure injection for PMM exhaustion, VMM map failure, and heap growth failure, and a sustained mixed stress test. NMI delivery, migration, and stress checks are skipped cleanly on a single CPU.
 - **M21 complete:** a process-facing syscall layer over the existing VFS: per-task file descriptors (`open`, `read`, `write`, `close`, `fstat`, `stat`, `lseek`), a growable `brk` heap, and anonymous private `mmap`. A checked-in freestanding Zig userland program exercises every path from ring 3, and the VFS reports `EROFS` for write-mode opens instead of dropping data.
 - **M22 complete:** a writable in-memory filesystem at `/`, with FAT kept as a read-only volume at `/fat` and the tar initramfs at `/initramfs`. The VFS and syscall layer add directory streams (`getdents`), `mkdir`, `unlink`, write/truncate/append opens, and user `spawn`/`wait`. One multicall Zig image is installed as `/bin/init`, `/bin/sh`, `/bin/ls`, `/bin/cat`, and `/bin/m22test`; normal boot starts `init`, which launches an interactive serial shell.
+- **M23 complete:** bounded refcounted pipes (`pipe`, `dup`, `dup2`), a `spawn` descriptor-inheritance mask, EOF and `EPIPE` semantics, and a shell that parses `|`, `<`, `>`, and `>>`. Pipeline stages inherit only the descriptors they need, and `/bin/echo` plus a stdin-capable `cat` make `cat /etc/motd | cat > /tmp/x` work. Signals, job control, and background `&` remain planned.
 - **Next:** see the [roadmap](docs/development/roadmap.md) for deferred work.
 
 ## Requirements
@@ -46,7 +47,9 @@ zig build test   # host tests + QEMU smoke and fault tests
 ```
 
 A normal boot ends at a userland prompt (`$`). The shell understands `help`,
-`echo`, `exit`, `ls`, and `cat`; `init` restarts it after `exit`.
+`echo`, `exit`, `ls`, and `cat`; it also supports pipelines and `<`/`>`/`>>`
+redirection, for example `cat /etc/motd | cat > /tmp/motd`. `init` restarts it
+after `exit`.
 
 Build options:
 - `-Doptimize={debug,safe,fast,small}` (default: `safe`/`ReleaseSafe`)
@@ -132,7 +135,7 @@ src/
   console.zig      framebuffer text console + serial mirroring
   font.zig         8x16 bitmap font
   limine.zig       Limine protocol bindings
-  main.zig         _start, kmain, panic, boot sequence, M1c-M22 smoke tests
+  main.zig         _start, kmain, panic, boot sequence, M1c-M23 smoke tests
   diagnostics.zig  panic frame-pointer stack walk and per-CPU dump
   shell.zig        serial shell commands and scripted command dispatcher
   watchdog.zig     lock-free NMI watchdog counters and LAPIC NMI delivery
@@ -140,7 +143,9 @@ src/
   memory/vmm.zig   4-level page tables, per-task address spaces, user copies, TLB shootdown
   memory/heap.zig  locked lazily mapped first-fit kernel heap + std.mem.Allocator
   process.zig      process table, spawn/wait/reap, exit status, generation handles
-  fd.zig           per-task file descriptor table over the VFS and console
+  fd.zig           per-task descriptor table over the VFS, console, and pipes
+  pipe.zig         fixed refcounted pipe pool with EOF and EPIPE
+  pipe_ring.zig    pure wrap-aware 4 KiB pipe ring
   user_abi.zig     shared ring-3 syscall numbers, flags, errors, Stat/Dirent layouts
   drivers/pci.zig  legacy PCI config space, enumeration, BAR decode, capabilities
   drivers/virtio_blk.zig  legacy virtio-blk split queue, polling, sector transfer
@@ -175,7 +180,7 @@ src/
   user/m21.ld      multi-segment ELF layout for the M21 Zig program
   user/m21_start.S M21 entry point and C-ABI-to-int-0x80 syscall shim
   user/m21.elf     checked-in M21 Zig fixture embedded with @embedFile
-  user/m22.zig     multicall userland: init, sh, ls, cat, and the M22 test applet
+  user/m22.zig     multicall userland: init, sh, ls, cat, echo, and test applets
   user/m22.ld      multi-segment ELF layout for the M22 Zig program
   user/m22_start.S M22 entry point and C-ABI-to-int-0x80 syscall shim
   user/m22.elf     checked-in M22 Zig fixture embedded with @embedFile

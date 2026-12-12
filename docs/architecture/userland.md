@@ -1,11 +1,12 @@
 # Userland and syscalls
 
 **Purpose:** describe the ring-3 syscall ABI, the per-task file-descriptor
-layer, directory streams, process creation and waiting, user heap and anonymous
-mappings, and the freestanding multicall Zig userland introduced in M22.
+layer, pipes and descriptor inheritance, directory streams, process creation and
+waiting, user heap and anonymous mappings, and the freestanding multicall Zig
+userland introduced in M22 and extended in M23.
 
-**Implementation status:** M21 and M22 are **IMPLEMENTED** and exercised by the
-QEMU smoke test and an interactive serial shell. `fork`/`exec`, pipes, signals,
+**Implementation status:** M21, M22, and M23 are **IMPLEMENTED** and exercised by
+the QEMU smoke test and an interactive serial shell. `fork`/`exec`, signals,
 `munmap`, file-backed `mmap`, and a general userland runtime remain **PLANNED**.
 
 ## Entry and register convention
@@ -52,18 +53,26 @@ rejects kernel tasks with `EINVAL`. Every pointer is copied through
 | 14 | `getdents` | `fd, buf, count` | Bytes written |
 | 15 | `mkdir` | `path` | 0 |
 | 16 | `unlink` | `path` | 0 |
-| 17 | `spawn` | `path, argv, argc` | Encoded process handle |
+| 17 | `spawn` | `path, argv, argc, inherit_mask` | Encoded process handle |
 | 18 | `wait` | `handle, timeout_ms` | Exit status, or `EAGAIN` on timeout |
+| 19 | `pipe` | `fds_out` | 0; writes `[read_fd, write_fd]` |
+| 20 | `dup` | `fd` | Lowest free descriptor |
+| 21 | `dup2` | `old_fd, new_fd` | `new_fd` |
+
+The fourth `spawn` argument lives in `r10`. A zero mask preserves the pre-M23
+behaviour and gives the child fresh console stdio; otherwise each set bit selects
+a parent descriptor to clone into the same number in the child.
 
 Errors are small negative values: `EBADSYS` (-1), `ENOENT` (-2), `EIO` (-5),
 `E2BIG` (-7), `ENOEXEC` (-8), `EBADF` (-9), `ECHILD` (-10), `EAGAIN` (-11),
 `ENOMEM` (-12), `EACCES` (-13), `EFAULT` (-14), `EEXIST` (-17), `ENOTDIR` (-20),
-`EISDIR` (-21), `EINVAL` (-22), `EMFILE` (-24), `EROFS` (-30),
-`ENAMETOOLONG` (-36), `ENOSYS` (-38), and `ENOTEMPTY` (-39).
+`EISDIR` (-21), `EINVAL` (-22), `EMFILE` (-24), `ESPIPE` (-29), `EROFS` (-30),
+`EPIPE` (-32), `ENAMETOOLONG` (-36), `ENOSYS` (-38), and `ENOTEMPTY` (-39).
 
 `read` and `write` copy through a 256-byte kernel buffer, so a large request is
 split into several backend calls and a partial transfer is reported as the
-number of bytes already moved.
+number of bytes already moved. Pipes are the exception on the write side: a
+blocking write retries until the whole request is accepted or the pipe fails.
 
 ## File descriptors
 
@@ -79,8 +88,12 @@ slot reset. User tasks start with:
 
 `open` installs a `vfs.File` in the lowest free slot at or above 3. Each open
 descriptor owns its own read/write offset, because `vfs.File` carries the
-offset by value. `close` resets the slot. The table is reset when the task
-finishes, so an exiting process cannot leak descriptors.
+offset by value. `dup` copies that value, so the duplicate gets an independent
+offset rather than POSIX's shared file description; the divergence is recorded
+in [technical debt](../development/technical-debt.md). `dup2` closes the target
+first, is a no-op when `old_fd == new_fd`, and can redirect 0/1/2 for shell
+save/restore sequences. `close` resets the slot. The table is reset when the
+task finishes, so an exiting process cannot leak descriptors.
 
 `fd.Table.read` rejects descriptors opened write-only with `EBADF` and rejects
 directory descriptors with `EISDIR`. Console input is non-blocking at this
@@ -93,8 +106,26 @@ backend without `write_fn` returns `EROFS`, and a directory returns `EISDIR`.
 Open flags select the access mode, `O_CREAT`, `O_TRUNC`, and `O_APPEND`; create
 and truncate are refused with `EROFS` on read-only mounts.
 
-`fstat` reports `stat_kind_file`, `stat_kind_console`, or `stat_kind_directory`;
-`stat` resolves a path through the VFS. The 16-byte `abi.Stat` layout is:
+### Pipes
+
+[`src/pipe.zig`](../../src/pipe.zig) owns a fixed pool of 16 pipes, each with a
+4 KiB ring buffer from [`src/pipe_ring.zig`](../../src/pipe_ring.zig). A pipe
+carries independent reader and writer reference counts. Descriptors hold those
+references: `dup`, `dup2`, and `spawn` inheritance retain an end, while `close`
+and process teardown release it. The pipe returns to the pool when both counts
+reach zero, so a blocked reader always keeps its object alive.
+
+`pipe` installs a read end and a write end in the lowest free slots, so a
+typical first pipe uses fds 3 and 4. Reads return zero at EOF once the last
+writer is closed. Writes return `EPIPE` once the last reader is closed; there is
+no `SIGPIPE`. Both calls are non-blocking inside the pipe layer: they return
+`EAGAIN` when the caller should retry, and the syscall layer sleeps 10 ms before
+retrying. This matters because syscalls run with interrupts disabled on the
+calling CPU; a busy loop would starve the timer that wakes the peer.
+
+`fstat` reports `stat_kind_file`, `stat_kind_console`, `stat_kind_directory`, or
+`stat_kind_pipe`; `stat` resolves a path through the VFS. The 16-byte `abi.Stat`
+layout is:
 
 ```text
 u64 size
@@ -102,8 +133,10 @@ u32 kind
 u32 pad
 ```
 
-`lseek` supports `SEEK_SET`, `SEEK_CUR`, and `SEEK_END` on regular files and
-rejects console descriptors with `EINVAL`.
+`lseek` supports `SEEK_SET`, `SEEK_CUR`, and `SEEK_END` on regular files,
+returns `ESPIPE` for pipes, and rejects console descriptors with `EINVAL`.
+`getdents` accepts only file-table directory descriptors and returns `ENOTDIR`
+for pipes and the console.
 
 ## User memory: `brk` and `mmap`
 
@@ -173,6 +206,14 @@ starts a joinable scheduler task through [`src/process.zig`](../../src/process.z
 The return value encodes a 32-bit pid and a 32-bit generation; `wait` validates
 both parts and returns `ECHILD` for a stale or unknown handle.
 
+The `r10` inherit mask selects parent descriptors to clone. A zero mask gives
+the child fresh console stdio, preserving the pre-M23 behavior; any other mask
+must stay below 16 bits and may only select open descriptors, otherwise `spawn`
+fails with `EBADF`. `process.spawn` builds the child table before the task is
+created and releases every retained pipe end if image loading or task creation
+fails. This explicit selection is what lets a pipeline stage inherit only the
+pipe ends it needs, which is required for EOF propagation.
+
 `wait` polls the scheduler task state. A finite timeout is capped at 60 seconds;
 a zero timeout waits indefinitely. The wait loop sleeps for one tick between
 checks. Sleeping is important rather than cosmetic: the caller is inside a
@@ -193,10 +234,27 @@ those symbols. It selects an applet from `argv[0]`:
 | Applet | Behavior |
 | --- | --- |
 | `init` | Spawns `/bin/sh`, waits, reports the exit status, and restarts the shell. |
-| `sh` | Line-oriented shell with `help`, `echo`, `exit`, `ls`, and `cat`; also supports `sh -c <command>`. |
+| `sh` | Line-oriented shell with `help`, `echo`, `exit`, `ls`, and `cat`; supports pipelines, redirection, and `sh -c <command>`. |
 | `ls` | Lists a directory through `getdents`, marking directories with `/`. |
-| `cat` | Copies a file to fd 1. |
+| `cat` | Copies each path to fd 1; with no path it copies standard input. |
+| `echo` | Writes its arguments to fd 1, so it can run inside a pipeline. |
 | `m22test` | Exercises the RAM root, directory stream, spawn/wait, and read-only mount checks. |
+| `m23test` | Exercises pipes, `dup`/`dup2`, blocking transfer, and shell pipelines/redirection. |
+
+All applets are links to the same `m22.elf` image; the image and file names are
+kept from M22 even though the multicall program now covers both milestones.
+
+The shell tokenizer understands spaces, tabs, `|`, `<`, `>`, and `>>`. It
+supports at most four pipeline stages and eight arguments per stage. Each stage
+resolves through `/bin/`; the builtins `help`, `exit`, and `echo` can be used
+alone or with redirection, and `echo` also exists as an applet so it can appear
+in a pipeline. Other builtins in a pipeline are rejected. The shell spawns each
+stage with an explicit `0b111` mask, closes its own pipe ends immediately after
+the spawn, and restores the saved descriptors, so the last writer's exit
+produces EOF for the next stage. Input redirection is limited to the first
+stage and output redirection to the last stage. Metacharacters delimit words, so
+`echo hi\|cat>/tmp/x` parses the same as the spaced form. There is no quoting,
+variable expansion, `&&`/`||`, or background `&`.
 
 [`src/user/m22_start.S`](../../src/user/m22_start.S) provides `_start` and the
 C-ABI-to-`int 0x80` shim. `_start` aligns the stack, calls `main`, and exits
@@ -277,6 +335,32 @@ m22: root mounts=3 applet_bytes=... status=0 reap=reaped pid=...
 selftest: M22 checks passed
 ```
 
+`selftestM23` spawns `/bin/m23test` and checks pipes and descriptor
+inheritance end to end. The program performs a same-process pipe round trip,
+verifies EOF after the last writer closes and `EPIPE` after the last reader
+closes, redirects stdout with `dup2` and restores it, pushes 8 KiB through a
+pipe into a spawned `sh -c "cat > ..."` (forcing blocking writes), and runs
+pipeline and redirection commands through the shell. The smoke test also checks
+that no pipes remain allocated afterward:
+
+```text
+selftest: checking M23 pipes and descriptor inheritance
+m23: user start
+m23: pipe roundtrip ok
+m23: pipe eof ok
+m23: pipe epipe ok
+m23: dup2 redirect ok
+m23: pipe blocking ok
+m23: shell pipeline ok
+m23: shell redirection ok
+m23: checks passed
+m23: applet_bytes=... status=0 reap=reaped pid=... pipes=0
+selftest: M23 checks passed
+```
+
+The host tests also cover the pipe ring directly: empty/full transitions, byte
+order across wrap, and zero-length operations.
+
 ## Limitations and planned work
 
 - The writable root is an in-memory filesystem, so all writes are lost on
@@ -284,14 +368,21 @@ selftest: M22 checks passed
 - The RAM filesystem is flat and bounded: 64 nodes, 128-byte paths, 63-byte
   names, and 64 KiB per file. There are no permissions or `chdir`, and paths are
   absolute.
-- Descriptors are not inherited because there is no `fork`/`exec`.
+- There is no `fork`/`exec`; processes are created only by loading an ELF image
+  with `spawn`. There is no signal or job-control model, so pipes have no
+  `SIGPIPE` delivery and the shell has no background `&`.
+- The pipe pool is fixed at 16 pipes of 4 KiB each. A process waiting on a full
+  or empty pipe polls in 10 ms sleeps instead of using per-pipe wait queues.
+- `dup` copies a file's offset instead of sharing the file description, which
+  diverges from POSIX for regular files; pipe ends still share the pipe object.
 - `brk` does not shrink mappings and `mmap` has no `munmap` or `mprotect`.
 - `mmap` is anonymous-only; file-backed mappings and shared mappings are
   **PLANNED**.
 - Console input blocks by polling the UART in 10 ms sleeps rather than by an
-  interrupt-driven TTY or line discipline.
-- There is no signal, job-control, pipe, or thread model.
-- The userland is a small multicall image, not a reusable runtime or libc.
+  interrupt-driven TTY or line discipline. `cat` with no path therefore exits
+  at the first empty console read instead of reading interactively.
+- The userland is a small multicall image, not a reusable runtime or libc. The
+  shell has no quoting or variable expansion.
 
 ## Related documentation
 

@@ -280,8 +280,9 @@ The remaining boundaries are:
 
 - the loader supports only `ET_EXEC`; there is no PIE, dynamic linking,
   relocation, interpreter, or `exec` to replace a live image;
-- `spawn`/`wait`/`reap` are kernel-side calls; ring 3 cannot create or wait for
-  processes, and descriptors are not inherited because there is no `fork`;
+- `spawn`/`wait`/`reap` are kernel-side calls; ring 3 can create and wait for
+  processes and can select descriptors to inherit, but there is no `fork` or
+  `exec`;
 - a process owns exactly one scheduler task, so there are no threads or shared
   address spaces;
 - user processes are pinned to one CPU, so address-space teardown is local but
@@ -403,12 +404,13 @@ shootdown before the old root is freed.
 The ABI uses `RAX` for the number, `RDI/RSI/RDX/R10/R8/R9` for arguments, and
 `RAX` for the result. M21 adds `open`, `read`, `write`, `close`, `fstat`,
 `stat`, `lseek`, `brk`, and `mmap`; M22 adds `getdents`, `mkdir`, `unlink`,
-`spawn`, and `wait`. `exit` still takes only the low 32 bits as a status,
+`spawn`, and `wait`; M23 adds `pipe`, `dup`, and `dup2` plus a descriptor-mask
+argument to `spawn`. `exit` still takes only the low 32 bits as a status,
 `getpid` returns the scheduler task ID, and `wait` returns an exit status in the
 same register as an error, so a negative child status cannot be distinguished
 from a failure.
 
-The interface is deliberately small: there is no `fork`, `exec`, pipe, signal,
+The interface is deliberately small: there is no `fork`, `exec`, signal,
 `munmap`, `mprotect`, or file-backed `mmap`; and `write`/`read` bounce through a
 256-byte kernel buffer. Console input is polled by sleeping in 10 ms steps
 inside the read syscall rather than by an interrupt-driven TTY. File descriptors
@@ -477,19 +479,41 @@ virtio driver should factor it into one module.
 [`src/fd.zig`](../../src/fd.zig).
 
 The Zig userland is one multicall image that becomes `init`, `sh`, `ls`, `cat`,
-and `m22test` through `argv[0]`. It has no libc, no startup runtime beyond the
-assembly shim, and no reusable syscall library. The file-descriptor table is a
-fixed 16-slot array, descriptors are not inherited, and there is no `fork`,
-`exec`, pipe, or signal interface. The shell reads blocking console input, but
-the underlying UART read polls in 10 ms sleeps rather than using an interrupt
-handler or line discipline. The writable root is RAM-only, so user files and
-the installed userland disappear on reboot.
+`echo`, `m22test`, and `m23test` through `argv[0]`. It has no libc, no startup
+runtime beyond the assembly shim, and no reusable syscall library. The
+file-descriptor table is a fixed 16-slot array; `spawn` can clone selected
+descriptors, but there is still no `fork`, `exec`, or signal interface. The
+shell parses `|`, `<`, `>`, and `>>` over at most four stages and eight
+arguments per stage, but has no quoting, variable expansion, `&&`/`||`, or
+background `&`. It reads blocking console input, but the underlying UART read
+polls in 10 ms sleeps rather than using an interrupt handler or line
+discipline. The writable root is RAM-only, so user files and the installed
+userland disappear on reboot.
 
 User memory is limited to a growable `brk` window and anonymous private `mmap`.
 There is no `munmap`, `mprotect`, file-backed mapping, demand paging, or
 copy-on-write. Pages are allocated and zero-filled eagerly, so a large `brk` or
 `mmap` request can fail from PMM exhaustion even if the program never touches
 most of the range.
+
+### 27. Pipes use a fixed pool, polling, and copied file offsets
+
+**Status: PARTIAL.** **Sources:**
+[`src/pipe.zig`](../../src/pipe.zig),
+[`src/pipe_ring.zig`](../../src/pipe_ring.zig),
+[`src/fd.zig`](../../src/fd.zig).
+
+Pipes are a fixed pool of 16 objects with 4 KiB rings. There is no dynamic
+growth, no per-pipe wait queue, and no `poll`/`select`: an empty or full pipe
+returns `EAGAIN`, and the syscall layer retries in 10 ms sleeps. This bounds
+latency and CPU use but is coarser than blocking on an event.
+
+A pipe has no signal integration, so a write after the last reader closes
+returns `EPIPE` instead of raising `SIGPIPE`; the shell relies on command exit
+status rather than signal termination. `dup` copies a `vfs.File` by value, so
+two descriptors for the same regular file have independent offsets, unlike
+POSIX's shared file description. Pipe ends are the exception: they reference the
+same pipe object and share its buffer and reference counts.
 
 ## Implementation status summary
 
@@ -512,9 +536,10 @@ most of the range.
 | User image loading | **IMPLEMENTED** | Validated `ET_EXEC` loading; PIE/dynamic linking/`exec` remain unsupported. |
 | User protection policy | **IMPLEMENTED** | NX enabled; RX/RO+NX/RW+NX user leaves and a stack guard page. |
 | Process lifecycle | **IMPLEMENTED** | Process table, spawn/wait/reap, stored status, generation handles. |
-| File descriptors | **IMPLEMENTED** | Per-task 16-slot table over the VFS and console; open/read/write/close/fstat/stat/lseek. |
+| File descriptors | **IMPLEMENTED** | Per-task 16-slot table over the VFS, console, and pipes; open/read/write/close/fstat/stat/lseek, `dup`/`dup2`, and mask-based inheritance. |
+| Pipes | **PARTIAL** | Refcounted 16-pipe pool with EOF/`EPIPE`; polling retries and no `SIGPIPE`. |
 | User heap and anonymous mmap | **PARTIAL** | `brk` grows only; `mmap` is anonymous-private only; no `munmap`/`mprotect`. |
-| Ring-3 process API | **PARTIAL** | File descriptors, `brk`, `mmap`, `spawn`, and `wait` exist; no `fork`/`exec`, pipes, or signals. |
+| Ring-3 process API | **PARTIAL** | File descriptors, pipes, `brk`, `mmap`, `spawn`, and `wait` exist; no `fork`/`exec`, signals, or job control. |
 | Zig userland runtime | **PARTIAL** | One freestanding multicall image; no libc or reusable syscall library. |
 | NX on kernel mappings | **DEFERRED** | User half only; kernel data pages remain executable. |
 | Ready-task migration | **PARTIAL** | Idle-path work stealing for `migratable` tasks; no periodic balancing. |
@@ -537,7 +562,7 @@ most of the range.
 | UDP sockets | **PARTIAL** | Eight fixed slots, one pending datagram each, kernel-side only. |
 | DNS | **PARTIAL** | A/IN query and answer parsing; one attempt; deterministic test stub. |
 | TCP, DHCP, IPv6, socket syscalls | **DEFERRED** | Planned after M21. |
-| Test coverage | **PARTIAL** | M11-M22 tests added; gaps listed above. |
+| Test coverage | **PARTIAL** | M11-M23 tests added; gaps listed above. |
 | Resource limits | **PARTIAL** | 4 GiB PMM, 64 MiB heap, 32 tasks, 16 processes, 8 CPUs. |
 
 ## Related documentation

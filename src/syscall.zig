@@ -15,6 +15,7 @@ const abi = @import("user_abi.zig");
 const console = @import("console.zig");
 const heap = @import("memory/heap.zig");
 const pmm = @import("memory/pmm.zig");
+const pipe_mod = @import("pipe.zig");
 const process = @import("process.zig");
 const sched = @import("sched.zig");
 const vmm = @import("memory/vmm.zig");
@@ -102,6 +103,9 @@ pub fn dispatch(saved_rsp: u64) u64 {
         abi.sys_unlink => regs.rax = @bitCast(handleUnlink(regs)),
         abi.sys_spawn => regs.rax = @bitCast(handleSpawn(regs)),
         abi.sys_wait => regs.rax = @bitCast(handleWait(regs)),
+        abi.sys_pipe => regs.rax = @bitCast(handlePipe(regs)),
+        abi.sys_dup => regs.rax = @bitCast(handleDup(regs)),
+        abi.sys_dup2 => regs.rax = @bitCast(handleDup2(regs)),
         else => regs.rax = @bitCast(enosys),
     }
     return saved_rsp;
@@ -121,6 +125,9 @@ fn handleWrite(regs: *SavedRegisters) i64 {
     const count: usize = @intCast(regs.rdx);
     if (count == 0) return 0;
 
+    const slot = task.fd_table.get(fd) orelse return abi.error_badf;
+    const is_pipe = slot.kind == .pipe_write;
+
     var copied: usize = 0;
     var buffer: [256]u8 = undefined;
     while (copied < count) {
@@ -129,10 +136,20 @@ fn handleWrite(regs: *SavedRegisters) i64 {
             return if (copied == 0) abi.error_fault else @intCast(copied);
         };
         const written = task.fd_table.write(fd, buffer[0..chunk]);
+        if (written == abi.error_again and is_pipe) {
+            // The pipe is full. Sleep so a reader can run; the caller is inside
+            // a syscall with interrupts disabled, so a busy loop would starve
+            // the timer that wakes us.
+            sched.sleepMs(10);
+            continue;
+        }
         if (written < 0) return if (copied == 0) written else @intCast(copied);
         const bytes: usize = @intCast(written);
         copied += bytes;
-        if (bytes < chunk) break;
+        // A blocking pipe write completes the whole request, retrying after
+        // short transfers. Regular files and the console keep their short-write
+        // behavior instead of spinning on a backend that cannot take more.
+        if (bytes == 0 or (bytes < chunk and !is_pipe)) break;
     }
     return @intCast(copied);
 }
@@ -147,12 +164,20 @@ fn handleRead(regs: *SavedRegisters) i64 {
 
     const slot = task.fd_table.get(fd) orelse return abi.error_badf;
     const is_console = slot.kind == .console_in;
+    const is_pipe = slot.kind == .pipe_read;
 
     var copied: usize = 0;
     var buffer: [256]u8 = undefined;
     while (copied < count) {
         const chunk = @min(buffer.len, count - copied);
         const got = task.fd_table.read(fd, buffer[0..chunk]);
+        if (got == abi.error_again and is_pipe) {
+            // Empty pipe with a live writer. Return a short read if some bytes
+            // already arrived; otherwise sleep so the writer can run.
+            if (copied != 0) break;
+            sched.sleepMs(10);
+            continue;
+        }
         if (got < 0) return if (copied == 0) got else @intCast(copied);
         if (got == 0) {
             // Console input blocks: sleep for one tick and poll again. File
@@ -228,6 +253,7 @@ fn handleFstat(regs: *SavedRegisters) i64 {
             stat.kind = if (file.entry.kind == .directory) abi.stat_kind_directory else abi.stat_kind_file;
         },
         .console_in, .console_out => stat.kind = abi.stat_kind_console,
+        .pipe_read, .pipe_write => stat.kind = abi.stat_kind_pipe,
         .unused => return abi.error_badf,
     }
 
@@ -257,6 +283,7 @@ fn handleLseek(regs: *SavedRegisters) i64 {
     const task = currentUserTask() orelse return abi.error_inval;
     if (regs.rdi >= abi.max_fds) return abi.error_badf;
     const slot = task.fd_table.get(@intCast(regs.rdi)) orelse return abi.error_badf;
+    if (slot.kind == .pipe_read or slot.kind == .pipe_write) return abi.error_spipe;
     const file = if (slot.file) |*value| value else return abi.error_inval;
 
     const offset: i64 = @bitCast(regs.rsi);
@@ -277,8 +304,8 @@ fn handleGetdents(regs: *SavedRegisters) i64 {
     const task = currentUserTask() orelse return abi.error_inval;
     if (regs.rdi >= abi.max_fds) return abi.error_badf;
     const slot = task.fd_table.get(@intCast(regs.rdi)) orelse return abi.error_badf;
+    if (slot.kind != .file) return abi.error_notdir;
     const file = if (slot.file) |*value| value else return abi.error_badf;
-    if (file.entry.kind != .directory) return abi.error_notdir;
 
     const count: usize = @intCast(regs.rdx);
     if (count == 0) return 0;
@@ -349,7 +376,10 @@ fn handleUnlink(regs: *SavedRegisters) i64 {
 }
 
 fn handleSpawn(regs: *SavedRegisters) i64 {
-    _ = currentUserTask() orelse return abi.error_inval;
+    const task = currentUserTask() orelse return abi.error_inval;
+
+    const mask = regs.r10;
+    if (mask != 0 and (mask >> abi.max_fds) != 0) return abi.error_inval;
 
     var path_buffer: [abi.max_path]u8 = undefined;
     const path = copyPath(regs.rdi, &path_buffer) catch |err| return switch (err) {
@@ -389,10 +419,12 @@ fn handleSpawn(regs: *SavedRegisters) i64 {
     const handle = process.spawn(image[0..size], .{
         .name = "user",
         .argv = argv[0..argc],
+        .inherit = .{ .table = &task.fd_table, .mask = mask },
     }) catch |err| return switch (err) {
         error.OutOfMemory => abi.error_nomem,
         error.TableFull, error.TaskCreationFailed => abi.error_again,
         error.NotInitialized => abi.error_nosys,
+        error.InvalidInherit => abi.error_badf,
         else => abi.error_noexec,
     };
 
@@ -414,6 +446,42 @@ fn handleWait(regs: *SavedRegisters) i64 {
         .timeout => return abi.error_again,
         .invalid => return abi.error_child,
     }
+}
+
+fn handlePipe(regs: *SavedRegisters) i64 {
+    const task = currentUserTask() orelse return abi.error_inval;
+    const pipe = pipe_mod.create() orelse return abi.error_mfile;
+
+    const read_fd = task.fd_table.installPipe(pipe, .read, abi.open_read_only) orelse {
+        pipe_mod.release(pipe, .read);
+        pipe_mod.release(pipe, .write);
+        return abi.error_mfile;
+    };
+    const write_fd = task.fd_table.installPipe(pipe, .write, abi.open_write_only) orelse {
+        _ = task.fd_table.close(read_fd);
+        pipe_mod.release(pipe, .write);
+        return abi.error_mfile;
+    };
+
+    const fds = [2]u32{ read_fd, write_fd };
+    vmm.copyToUser(regs.rdi, std.mem.asBytes(&fds)) catch {
+        _ = task.fd_table.close(read_fd);
+        _ = task.fd_table.close(write_fd);
+        return abi.error_fault;
+    };
+    return 0;
+}
+
+fn handleDup(regs: *SavedRegisters) i64 {
+    const task = currentUserTask() orelse return abi.error_inval;
+    if (regs.rdi >= abi.max_fds) return abi.error_badf;
+    return task.fd_table.dup(@intCast(regs.rdi));
+}
+
+fn handleDup2(regs: *SavedRegisters) i64 {
+    const task = currentUserTask() orelse return abi.error_inval;
+    if (regs.rdi >= abi.max_fds or regs.rsi >= abi.max_fds) return abi.error_badf;
+    return task.fd_table.dup2(@intCast(regs.rdi), @intCast(regs.rsi));
 }
 
 fn encodeHandle(handle: process.Handle) u64 {

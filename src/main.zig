@@ -25,6 +25,7 @@ const pic = @import("arch/x86_64/pic.zig");
 const pit = @import("arch/x86_64/pit.zig");
 const sched = @import("sched.zig");
 const process = @import("process.zig");
+const pipe = @import("pipe.zig");
 const smp = @import("smp.zig");
 const sync = @import("sync.zig");
 const time = @import("time.zig");
@@ -43,7 +44,7 @@ const diagnostics = @import("diagnostics.zig");
 const shell = @import("shell.zig");
 const watchdog = @import("watchdog.zig");
 
-pub const version = "0.22.0-m22";
+pub const version = "0.23.0-m23";
 
 const timer_hz: u32 = time.tick_hz;
 const timer_test_ticks: u64 = 30;
@@ -94,6 +95,9 @@ const m21_env = [_][]const u8{"M21=1"};
 const m22_wait_timeout_ms: u64 = 3_000;
 const m22_argv = [_][]const u8{"m22test"};
 const m22_init_argv = [_][]const u8{"init"};
+
+const m23_wait_timeout_ms: u64 = 20_000;
+const m23_argv = [_][]const u8{"m23test"};
 
 const m20_shell_stack_size = 16 * 1024;
 var m20_shell_stack: [m20_shell_stack_size]u8 align(16) = undefined;
@@ -486,6 +490,7 @@ export fn kmain() callconv(.c) noreturn {
     cpu.initPerCpu(0, bsp_lapic_id);
     sched.init();
     process.init();
+    pipe.init();
     vmm.setTlbShootdownHandler(&sched.shootdownTlb);
 
     // Establish the time base before any AP is released. The TSC calibration
@@ -734,6 +739,13 @@ export fn kmain() callconv(.c) noreturn {
             qemu.exit(qemu.EXIT_FAILURE);
         }
         serial.write("selftest: M22 checks passed\n");
+
+        serial.write("selftest: checking M23 pipes and descriptor inheritance\n");
+        if (!selftestM23()) {
+            serial.write("selftest: M23 checks failed\n");
+            qemu.exit(qemu.EXIT_FAILURE);
+        }
+        serial.write("selftest: M23 checks passed\n");
 
         serial.write("selftest: triggering int3\n");
         asm volatile ("int3");
@@ -3071,6 +3083,54 @@ fn selftestM22() bool {
 
     console.print("m22: root mounts={d} applet_bytes={d} status=0 reap={s} pid={d}\n", .{
         vfs.count(), size, @tagName(reaped.outcome), handle.pid,
+    });
+    return true;
+}
+
+/// Load the M23 userland program and verify pipes, `dup`, and descriptor
+/// inheritance through the shell. The host-side ring tests cover the buffer
+/// arithmetic; this checks the syscall and process plumbing end to end.
+fn selftestM23() bool {
+    for ([_][]const u8{ "/bin/echo", "/bin/m23test" }) |path| {
+        if (vfs.open(path) == null) {
+            console.print("m23: missing applet {s}\n", .{path});
+            return false;
+        }
+    }
+
+    var file = vfs.open("/bin/m23test") orelse return false;
+    const size: usize = @intCast(file.entry.size);
+    if (size == 0 or size > 64 * 1024) return false;
+
+    const image = heap.alloc(size, 16) orelse return false;
+    defer heap.free(image, size);
+    if (file.readAll(image[0..size]) == null) return false;
+
+    const handle = process.spawn(image[0..size], .{
+        .name = "m23-user",
+        .argv = &m23_argv,
+    }) catch |err| {
+        console.print("m23: spawn failed: {s}\n", .{@errorName(err)});
+        return false;
+    };
+
+    const result = process.wait(handle, m23_wait_timeout_ms);
+    if (result.outcome != .exited or result.status != 0) {
+        console.print("m23: user outcome={s} status={d}\n", .{
+            @tagName(result.outcome), result.status,
+        });
+        _ = process.reap(handle);
+        return false;
+    }
+
+    const reaped = process.reap(handle);
+    if (reaped.outcome != .reaped or reaped.status != 0) return false;
+
+    const stats = process.stats();
+    if (stats.slots != 0 or stats.live != 0) return false;
+
+    console.print("m23: applet_bytes={d} status=0 reap={s} pid={d} pipes={d}\n", .{
+        size, @tagName(reaped.outcome), handle.pid, pipe.activeCount(),
     });
     return true;
 }

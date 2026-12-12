@@ -43,7 +43,9 @@ fn installUserland() void {
     _ = ramfs.install("/bin/sh", user.m22_elf);
     _ = ramfs.install("/bin/ls", user.m22_elf);
     _ = ramfs.install("/bin/cat", user.m22_elf);
+    _ = ramfs.install("/bin/echo", user.m22_elf);
     _ = ramfs.install("/bin/m22test", user.m22_elf);
+    _ = ramfs.install("/bin/m23test", user.m22_elf);
     _ = ramfs.install("/etc/motd", motd);
     _ = ramfs.install("/README", readme);
 }

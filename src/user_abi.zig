@@ -22,6 +22,13 @@ pub const sys_mkdir: u64 = 15;
 pub const sys_unlink: u64 = 16;
 pub const sys_spawn: u64 = 17;
 pub const sys_wait: u64 = 18;
+pub const sys_pipe: u64 = 19;
+pub const sys_dup: u64 = 20;
+pub const sys_dup2: u64 = 21;
+
+/// `spawn` takes a descriptor-inheritance mask as its fourth argument. Zero
+/// keeps the historical behavior: the child starts with fresh console stdio.
+pub const spawn_default_fds: u64 = 0;
 
 pub const error_badsys: i64 = -1;
 pub const error_noent: i64 = -2;
@@ -39,7 +46,9 @@ pub const error_notdir: i64 = -20;
 pub const error_isdir: i64 = -21;
 pub const error_inval: i64 = -22;
 pub const error_mfile: i64 = -24;
+pub const error_spipe: i64 = -29;
 pub const error_rofs: i64 = -30;
+pub const error_pipe: i64 = -32;
 pub const error_nametoolong: i64 = -36;
 pub const error_nosys: i64 = -38;
 pub const error_notempty: i64 = -39;
@@ -70,6 +79,7 @@ pub const stderr: u32 = 2;
 pub const stat_kind_file: u32 = 1;
 pub const stat_kind_console: u32 = 2;
 pub const stat_kind_directory: u32 = 3;
+pub const stat_kind_pipe: u32 = 4;
 
 /// File metadata returned by `fstat` and `stat`. Kept to 16 bytes so the
 /// userland layout is stable and easy to check.

@@ -2,7 +2,7 @@
 
 **Purpose:** describe the host tests, the QEMU selftest, the fault test, the
 fallback boot test, the panic test, the harness assertions, and the validation
-recorded for M22.
+recorded for M23.
 
 **Implementation status:** the test flow is **IMPLEMENTED** and is the required
 verification path for each milestone. Coverage gaps are documented below and in
@@ -13,7 +13,7 @@ verification path for each milestone. Coverage gaps are documented below and in
 | Layer | Command | What it proves |
 | --- | --- | --- |
 | Host unit tests | part of `zig build test` | The host harness, Limine bindings, and the pure FAT/tar/VFS and network packet modules run. |
-| QEMU selftest | `tools/run.sh <selftest> --test` | Boot, memory, interrupts, per-CPU scheduling, per-CPU timers, ACPI/IOAPIC delivery, synchronization, FPU, LAPIC/IPIs, concurrent allocation, TLB-shootdown, storage, networking, shell, panic diagnostics, NMI delivery, migration, failure injection, mixed stress, the writable RAM root, directory/write syscalls, `spawn`/`wait`, and the userland work together. |
+| QEMU selftest | `tools/run.sh <selftest> --test` | Boot, memory, interrupts, per-CPU scheduling, per-CPU timers, ACPI/IOAPIC delivery, synchronization, FPU, LAPIC/IPIs, concurrent allocation, TLB-shootdown, storage, networking, shell, panic diagnostics, NMI delivery, migration, failure injection, mixed stress, the writable RAM root, directory/write syscalls, `spawn`/`wait`, pipes, descriptor inheritance, and the userland work together. |
 | QEMU fault test | `tools/run.sh <fault-test> --test-fault` | The `#PF` gate, `CR2` reporting, and fatal-exception exit path work. |
 | QEMU fallback boot | `tools/run.sh <fallback> --test-boot` | A `force_pit` image reaches the legacy PIT timer path and the idle transition. |
 | QEMU panic test | `tools/run.sh <panic-test> --test-panic` | The frame-pointer stack walk, per-CPU dump, and panic exit path work. |
@@ -43,6 +43,7 @@ test {
     _ = @import("net/icmp.zig");
     _ = @import("net/ipv4.zig");
     _ = @import("net/udp.zig");
+    _ = @import("pipe_ring.zig");
 }
 
 test "host test harness works" {
@@ -53,11 +54,12 @@ test "host test harness works" {
 Importing a module from a test block pulls its `test` declarations into the same
 test binary. Only pure, platform-independent modules may be imported there;
 kernel subsystems are exercised through QEMU because they depend on x86_64 state
-and devices. The host test run currently executes twenty-six tests: the harness
-and Limine marker checks, four FAT16/FAT32 tests that build images in memory,
-two tar tests, two VFS mount/offset tests, one RAM-filesystem path-normalization
-test, and fifteen network tests covering Ethernet framing, ARP, IPv4, ICMP,
-UDP, checksums, and DNS encoding and answer decompression.
+and devices. The host test run currently executes thirty tests: the harness and
+Limine marker checks, four FAT16/FAT32 tests that build images in memory, two
+tar tests, two VFS mount/offset tests, one RAM-filesystem path-normalization
+test, three pipe-ring tests, and fifteen network tests covering Ethernet
+framing, ARP, IPv4, ICMP, UDP, checksums, and DNS encoding and answer
+decompression.
 
 ## QEMU selftest
 
@@ -130,8 +132,14 @@ initialization, `kmain` runs the checks in this order.
 | M22 spawn | `m22: spawn cat ok`, `m22: spawn ls ok`, `m22: spawn ok` | `/bin/cat` and `/bin/ls` load from the RAM root through `spawn`, their output is checked, `wait` returns the status, and the processes are reaped. |
 | M22 mount/userland | `m22: root mounts=3 applet_bytes=... status=0 reap=reaped pid=...` | Three mounts are present (`/`, `/fat`, `/initramfs`), the embedded applet is non-empty, and the final process is reaped cleanly. |
 | M22 result | `selftest: M22 checks passed` | The writable root, userland install, applet spawn, and reap paths all ran. The interactive `welcome to zig-kernel` / `ls: bin/` lines come from the separate PTY harness, not this assertion list. |
+| M23 pipe primitives | `m23: user start`, `m23: pipe roundtrip ok`, `m23: pipe eof ok`, `m23: pipe epipe ok` | A same-process pipe round trip works, the last writer's close produces EOF, and the last reader's close produces `EPIPE`. |
+| M23 dup/dup2 | `m23: dup2 redirect ok` | `dup2` redirects stdout into a file, a saved `dup` restores the console, and the file content is verified. |
+| M23 blocking transfer | `m23: pipe blocking ok` | 8 KiB is written through a pipe into a spawned `sh -c "cat > ..."`, forcing the writer to sleep and retry on a full pipe. |
+| M23 shell grammar | `m23: shell pipeline ok`, `m23: shell redirection ok` | Pipelines with and without spaces around `\|`/`>`, output redirection, and input redirection on a pipeline's first stage all produce the expected files. |
+| M23 cleanup | `m23: applet_bytes=... status=0 reap=reaped pid=... pipes=0` | The M23 process exits 0, is reaped, and every pipe has returned to the pool. |
+| M23 result | `selftest: M23 checks passed` | Pipes, `dup`/`dup2`, spawn inheritance, and shell pipelines/redirection all ran. |
 | `int3` | `returned from int3` | Triggers a breakpoint on the BSP and proves the handler resumes. |
-| Success | `M22 checks passed` | Exits QEMU successfully after `int3` returns. |
+| Success | `M23 checks passed` | Exits QEMU successfully after `int3` returns. |
 
 The panic-test image additionally asserts `[panic] M20 panic test`,
 `panic: per-cpu dump`, `panic: stack`, at least one
@@ -353,6 +361,49 @@ The selftest mode times out after 120 seconds; the fault and panic modes after
 expected to stay idle.
 
 ## Recorded validation
+
+### M23 validation
+
+M23 validation ran the full matrix:
+
+- `zig build` (default ReleaseSafe): passed;
+- default KVM `zig build test` (`SMP=4`): passed;
+- TCG `ZIG_KERNEL_NO_KVM=1 zig build test`: passed;
+- `ZIG_KERNEL_SMP=2 zig build test`: passed;
+- `ZIG_KERNEL_SMP=1 zig build test`: passed;
+- `zig build -Doptimize=Debug test`: passed;
+- an interactive serial PTY harness sent `cat /etc/motd | cat > /tmp/motd2`,
+  `cat /tmp/motd2`, `ls / | cat`, `echo pipe|cat`, and
+  `cat < /etc/motd | cat` to the normal-boot shell and found the expected
+  output;
+- `zig fmt --check build.zig src tools`, `git diff --check`,
+  `bash -n tools/run.sh`, `bash -n tools/build-user.sh`, and the Python compile
+  checks passed.
+
+The automated `m23test` covers the same grammar through `sh -c`, so both the
+ring-3 program path and the interactive console path are exercised.
+
+The default KVM run reported:
+
+```text
+selftest: checking M23 pipes and descriptor inheritance
+m23: user start
+m23: pipe roundtrip ok
+m23: pipe eof ok
+m23: pipe epipe ok
+m23: dup2 redirect ok
+m23: pipe blocking ok
+m23: shell pipeline ok
+m23: shell redirection ok
+m23: checks passed
+m23: applet_bytes=19128 status=0 reap=reaped pid=1 pipes=0
+selftest: M23 checks passed
+```
+
+The single-CPU run still prints the M20 skip markers
+(`m20: nmi skipped cpus=1`, `m20: migration skipped cpus=1`) and passes the
+M21-M23 userland checks, because the pipe and descriptor paths do not require
+SMP.
 
 ### M22 validation
 
@@ -799,6 +850,11 @@ commit. Earlier M10-M13 validation remains in
 - User syscalls are tested through the fixture only; there is no fuzzing of the
   syscall frame or of arbitrary user pointers beyond one unmapped and one
   non-canonical address.
+- M23 tests one pipe pair at a time, a single 8 KiB blocking transfer, and one
+  pipeline shape. It does not cover pipe-pool exhaustion, many concurrent
+  pipes, wraparound with interleaved readers and writers, `dup2` onto a pipe
+  end, `EPIPE` after a partial write, or a pipeline longer than four stages.
+  There is no signal path to test `SIGPIPE` delivery.
 - Debug builds are validated by running the same test flow with
   `-Doptimize=Debug`, but there is no separate debug-only test suite.
 - M18 exercises one FAT16 image and one tar archive. It does not cover FAT32 on
@@ -841,12 +897,12 @@ commit. Earlier M10-M13 validation remains in
 
 | Feature | Status | Notes |
 | --- | --- | --- |
-| Host test harness | **IMPLEMENTED** | Harness, Limine marker, and pure FAT/RAMFS/tar/VFS and network tests; twenty-six tests total. |
-| QEMU selftest | **IMPLEMENTED** | Checks M1c-M22 behavior, AP scheduling, IPIs, per-CPU timers, ACPI/IOAPIC delivery, concurrent allocation, TLB hardening, timekeeping, join, priorities, ring 3, address-space isolation, user copies, general ELF loading, W^X/NX, argv/envp, process lifecycle, PCI/virtio-blk, RAMFS/FAT/VFS, initramfs, virtio-net, ARP/ICMP/UDP/DNS, shell, failure injection, NMI delivery, migration, mixed stress, file descriptors, `brk`/`mmap`, directory/write syscalls, `spawn`/`wait`, a Zig userland program, and `int3`. |
+| Host test harness | **IMPLEMENTED** | Harness, Limine marker, pure FAT/RAMFS/tar/VFS, pipe-ring, and network tests; thirty tests total. |
+| QEMU selftest | **IMPLEMENTED** | Checks M1c-M23 behavior, AP scheduling, IPIs, per-CPU timers, ACPI/IOAPIC delivery, concurrent allocation, TLB hardening, timekeeping, join, priorities, ring 3, address-space isolation, user copies, general ELF loading, W^X/NX, argv/envp, process lifecycle, PCI/virtio-blk, RAMFS/FAT/VFS, initramfs, virtio-net, ARP/ICMP/UDP/DNS, shell, failure injection, NMI delivery, migration, mixed stress, file descriptors, `brk`/`mmap`, directory/write syscalls, `spawn`/`wait`, pipes, descriptor inheritance, shell pipelines, and `int3`. |
 | QEMU fault test | **IMPLEMENTED** | Verifies #PF and CR2 with APs online. |
 | QEMU fallback boot test | **IMPLEMENTED** | `force_pit` image reaches the PIT timer path and idle transition. |
 | QEMU panic test | **IMPLEMENTED** | Verifies the frame-pointer stack walk, per-CPU dump, and panic exit. |
-| Log-marker assertions | **IMPLEMENTED** | Marker list plus dynamic `smp: cpus=<N>` and M11-M22 test results. |
+| Log-marker assertions | **IMPLEMENTED** | Marker list plus dynamic `smp: cpus=<N>` and M11-M23 test results. |
 | Dynamic SMP assertion | **IMPLEMENTED** | Derived from `ZIG_KERNEL_SMP`; verified with 1, 2, and 4 CPUs. |
 | AP exception/FPU test | **IMPLEMENTED** | `int3` on CPU 1 with XMM5 preservation. |
 | TLB-shootdown test | **IMPLEMENTED** | Counter check, IRQ-off target, and concurrent shootdowns. |

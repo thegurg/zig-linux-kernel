@@ -19,7 +19,7 @@ source wins and the document should be corrected.
 | **PLANNED** | Not implemented yet. Planned work is kept separate from implemented behavior. |
 
 The current release string in [`src/main.zig`](../src/main.zig) is
-`0.22.0-m22`. Milestones M0 through M22 are implemented, and deferred work is
+`0.23.0-m23`. Milestones M0 through M23 are implemented, and deferred work is
 recorded in the [roadmap](development/roadmap.md).
 
 ## Architecture
@@ -36,7 +36,7 @@ recorded in the [roadmap](development/roadmap.md).
 | [Storage, filesystems, and initramfs](architecture/storage.md) | PCI enumeration, legacy virtio-blk polling, block layer, the writable RAM root, read-only FAT16/FAT32, the VFS, and the tar initramfs. |
 | [Networking](architecture/network.md) | Legacy virtio-net polling, Ethernet/ARP/IPv4/ICMP/UDP, loopback, UDP sockets, and the DNS test path. |
 | [Diagnostics and robustness](architecture/diagnostics.md) | Serial shell, panic stack unwinding and per-CPU dumps, NMI watchdog, scheduler migration, and failure injection. |
-| [Userland and syscalls](architecture/userland.md) | Ring-3 ABI, file descriptors, directory streams, `spawn`/`wait`, `brk`/`mmap`, the multicall Zig userland, and the M21/M22 tests. |
+| [Userland and syscalls](architecture/userland.md) | Ring-3 ABI, file descriptors, pipes and descriptor inheritance, directory streams, `spawn`/`wait`, `brk`/`mmap`, the multicall Zig userland, and the M21-M23 tests. |
 
 ## Development
 
@@ -45,7 +45,7 @@ recorded in the [roadmap](development/roadmap.md).
 | [Building](development/building.md) | Toolchain requirements, build options, kernel variants, and the QEMU harness. |
 | [Testing](development/testing.md) | Host tests, QEMU smoke, fault, fallback-boot, and panic tests, assertions, exit codes, and recorded results. |
 | [Technical debt and known issues](development/technical-debt.md) | Correctness hazards, unsafe assumptions, and current limitations. |
-| [Roadmap](development/roadmap.md) | M22 results and the deferred work planned beyond it. |
+| [Roadmap](development/roadmap.md) | M23 results and the deferred work planned beyond it. |
 
 ## Suggested reading paths
 

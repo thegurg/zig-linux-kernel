@@ -4,7 +4,7 @@
 in this document is implemented unless it is also described as implemented in
 the architecture documents.
 
-**Current status:** M0-M22 are complete and validated through the QEMU test
+**Current status:** M0-M23 are complete and validated through the QEMU test
 flow. Later work is recorded separately at the end of this document.
 
 ## Pre-M11 bugfix pass (complete)
@@ -1074,9 +1074,94 @@ polled in 10 ms sleeps rather than interrupt-driven. These are recorded in
 [technical debt](../development/technical-debt.md) and in the
 [userland page](../architecture/userland.md).
 
+## M23: pipes and descriptor inheritance (complete)
+
+### Goal
+
+Give the userland real pipes, `dup`/`dup2`, and descriptor inheritance across
+`spawn`, so the shell can run pipelines and redirections instead of treating
+every command as an isolated console program.
+
+### Scope
+
+1. **Pipes** — bounded, refcounted kernel pipe objects with EOF and `EPIPE`
+   semantics, exposed through syscalls 19-21.
+2. **Descriptor table** — pipe ends, reference-counted `close`/`closeAll`,
+   `dup`/`dup2`, and a selective child-table export.
+3. **Spawn inheritance** — a 16-bit mask in `r10`; zero keeps the old fresh-stdio
+   behavior, while set bits clone the selected parent descriptors.
+4. **Shell grammar** — `|`, `<`, `>`, and `>>`, with up to four stages and an
+   `/bin/echo` applet so `echo` can participate in pipelines.
+5. **Blocking I/O** — pipe reads and writes retry in 10 ms sleeps from the
+   syscall layer, mirroring the existing console and `wait` pattern.
+
+### Tests
+
+- A ring-3 program performs a pipe round trip, observes EOF after the last
+  writer closes, and observes `EPIPE` after the last reader closes.
+- `dup2` redirects stdout to a file and a saved `dup` restores it.
+- 8 KiB is pushed through a pipe into a spawned `sh -c "cat > ..."`, forcing the
+  writer to block on a full pipe.
+- The shell runs `cat /etc/motd | cat > ...`, `echo hi | cat > ...`, and
+  `cat /etc/motd > ...`, and the files match.
+- Host tests cover the ring's empty/full/wrap behavior.
+- The existing M0-M22 tests still pass.
+
+### Results
+
+M23 keeps the single multicall image and adds no persistent state.
+
+- [`src/pipe_ring.zig`](../../src/pipe_ring.zig) is a pure bounded ring: 4 KiB,
+  wrap-aware, with short reads/writes and host tests.
+- [`src/pipe.zig`](../../src/pipe.zig) owns a fixed pool of 16 pipes with an
+  IRQ-safe lock, reader/writer reference counts, EOF, and `EPIPE`. It never
+  sleeps; it returns `EAGAIN` and leaves scheduling to the syscall layer.
+- [`src/fd.zig`](../../src/fd.zig) adds `pipe_read`/`pipe_write` slots,
+  refcounted `close`/`closeAll`, `dup`, `dup2`, and `select`, which builds a child
+  table from an inheritance mask and retains only the selected ends.
+- [`src/syscall.zig`](../../src/syscall.zig) implements `pipe`, `dup`, `dup2`,
+  the spawn mask, `ESPIPE`/`ENOTDIR`/pipe stat handling, and blocking pipe I/O.
+  A pipe write completes the whole request instead of reporting a short transfer.
+- [`src/user_abi.zig`](../../src/user_abi.zig) defines syscalls 19-21, `EPIPE`,
+  `ESPIPE`, `stat_kind_pipe`, and `spawn_default_fds`.
+- [`src/process.zig`](../../src/process.zig) and
+  [`src/sched.zig`](../../src/sched.zig) thread the selected table into task
+  creation and release it on failure and exit.
+- [`src/user/m22.zig`](../../src/user/m22.zig) adds `pipe`/`dup`/`dup2` shims, a
+  pipeline parser and executor, redirection save/restore, a stdin-capable `cat`,
+  `/bin/echo`, and `m23test`.
+- [`src/storage.zig`](../../src/storage.zig) installs `/bin/echo` and
+  `/bin/m23test`; [`src/main.zig`](../../src/main.zig) adds `selftestM23`.
+- [`tools/run.sh`](../../tools/run.sh) asserts the M23 markers, including that
+  the pipe pool is empty after the test.
+
+The default KVM run logged:
+
+```text
+selftest: checking M23 pipes and descriptor inheritance
+m23: user start
+m23: pipe roundtrip ok
+m23: pipe eof ok
+m23: pipe epipe ok
+m23: dup2 redirect ok
+m23: pipe blocking ok
+m23: shell pipeline ok
+m23: shell redirection ok
+m23: checks passed
+m23: applet_bytes=19128 status=0 reap=reaped pid=1 pipes=0
+selftest: M23 checks passed
+```
+
+Limitations carried forward: there is still no `fork`/`exec`, no signals or job
+control, no background `&`, and no `SIGPIPE`; pipes poll with a fixed 10 ms
+sleep; the pool is fixed at 16 pipes; and `dup` copies a file offset instead of
+sharing the file description. The shell has no quoting or variable expansion.
+These are recorded in [technical debt](../development/technical-debt.md) and in
+the [userland page](../architecture/userland.md).
+
 ## Later work
 
-The following items remain deferred beyond M22. They are ordered by
+The following items remain deferred beyond M23. They are ordered by
 dependency, not by priority.
 
 | Item | Status | Notes |
@@ -1089,7 +1174,9 @@ dependency, not by priority.
 | More than 8 CPUs | **PLANNED** | `max_cpus = 8`; GDT/TSS layout must change. |
 | Persistent writable storage | **PLANNED** | The M22 root is RAM-only; on-disk writes, rename, and fsync are not implemented. |
 | Permissions and `chdir` | **PLANNED** | Directory streams exist, but there are no mode bits or current-directory state. |
-| `fork`/`exec`, pipes, signals | **PLANNED** | Descriptors are not inherited and there is no job control. |
+| `fork`/`exec`, signals | **PLANNED** | `spawn` is the only process-creation path, and there is no job control or `SIGPIPE`. |
+| Background jobs and job control | **PLANNED** | The shell runs pipelines in the foreground; `&` is not parsed. |
+| Shared file descriptions for `dup` | **PLANNED** | `dup` copies `vfs.File` by value, so duplicates have independent offsets; pipes share correctly. |
 | `munmap`, `mprotect`, file-backed `mmap` | **PLANNED** | Current `mmap` is anonymous-private only. |
 | Interrupt-driven console TTY | **PLANNED** | Console input currently polls the UART in the syscall loop. |
 | Linux ABI compatibility subset | **PLANNED** | Optional later path to run static musl/busybox binaries. |
@@ -1124,6 +1211,7 @@ dependency, not by priority.
 | M20 | **IMPLEMENTED** | Serial shell, panic unwinding and per-CPU dump, cross-CPU NMI watchdog, opt-in ready-task migration, PMM/VMM/heap failure injection, mixed stress, panic-test image. |
 | M21 | **IMPLEMENTED** | Per-task file descriptors over the VFS, `fstat`/`stat`/`lseek`, growable `brk`, anonymous `mmap`, shared ring-3 ABI, and a freestanding Zig userland fixture. |
 | M22 | **IMPLEMENTED** | Writable RAM filesystem root, VFS write/create/mkdir/unlink/truncate/readdir, `getdents`/`spawn`/`wait`, blocking console input, a multicall Zig userland, and an interactive userland shell on normal boot. |
+| M23 | **IMPLEMENTED** | Refcounted bounded pipes, `pipe`/`dup`/`dup2`, spawn descriptor-inheritance masks, `EPIPE`/EOF handling, and shell pipelines plus `<`/`>`/`>>` redirection. |
 
 ## Related documentation
 

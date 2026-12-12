@@ -141,8 +141,24 @@ fn unlink(path: [*:0]const u8) i64 {
     return sys(abi.sys_unlink, @intFromPtr(path), 0, 0, 0, 0, 0);
 }
 
+fn pipeOut(fds: *[2]u32) i64 {
+    return sys(abi.sys_pipe, @intFromPtr(fds), 0, 0, 0, 0, 0);
+}
+
+fn dup(fd: u32) i64 {
+    return sys(abi.sys_dup, fd, 0, 0, 0, 0, 0);
+}
+
+fn dup2(old_fd: u32, new_fd: u32) i64 {
+    return sys(abi.sys_dup2, old_fd, new_fd, 0, 0, 0, 0);
+}
+
 fn spawnProcess(path: [*:0]const u8, argv: []const [*:0]const u8) i64 {
-    return sys(abi.sys_spawn, @intFromPtr(path), @intFromPtr(argv.ptr), argv.len, 0, 0, 0);
+    return spawnProcessMasked(path, argv, abi.spawn_default_fds);
+}
+
+fn spawnProcessMasked(path: [*:0]const u8, argv: []const [*:0]const u8, mask: u64) i64 {
+    return sys(abi.sys_spawn, @intFromPtr(path), @intFromPtr(argv.ptr), argv.len, mask, 0, 0);
 }
 
 fn waitProcess(handle: i64, timeout_ms: u64) i64 {
@@ -166,7 +182,9 @@ export fn main(argc: i32, argv: [*]const [*:0]u8, envp: [*]const [*:0]u8) i32 {
     if (equal(name, "sh")) return shMain(argc, argv);
     if (equal(name, "ls")) return lsMain(argc, argv);
     if (equal(name, "cat")) return catMain(argc, argv);
+    if (equal(name, "echo")) return echoMain(argc, argv);
     if (equal(name, "m22test")) return testMain();
+    if (equal(name, "m23test")) return testM23Main();
 
     print("m22: unknown applet ");
     print(name);
@@ -200,8 +218,17 @@ fn initMain() i32 {
 // sh
 // ---------------------------------------------------------------------------
 
-const sh_max_line = 128;
+const sh_max_line = 256;
+const max_stages = 4;
 var exit_requested = false;
+
+const Stage = struct {
+    argv: [abi.max_args][*:0]const u8 = undefined,
+    argc: usize = 0,
+    input: ?[*:0]const u8 = null,
+    output: ?[*:0]const u8 = null,
+    append: bool = false,
+};
 
 fn shMain(argc: i32, argv: [*]const [*:0]u8) i32 {
     print("sh: type 'help' for commands\n");
@@ -256,40 +283,198 @@ fn readLine(buffer: []u8) ?usize {
     }
 }
 
-fn executeLine(line: [:0]u8) i32 {
-    var argv: [abi.max_args][*:0]const u8 = undefined;
-    var count: usize = 0;
+fn isWordBreak(byte: u8) bool {
+    return byte == ' ' or byte == '\t' or byte == '|' or byte == '<' or byte == '>';
+}
 
-    var index: usize = 0;
-    while (index < line.len) {
-        while (index < line.len and (line[index] == ' ' or line[index] == '\t')) : (index += 1) {
-            line[index] = 0;
+fn syntaxError(message: []const u8) i32 {
+    print("sh: ");
+    print(message);
+    print("\n");
+    return 2;
+}
+
+const TokenKind = enum { word, pipe, redirect_in, redirect_out, redirect_append };
+
+const Token = struct {
+    kind: TokenKind,
+    text: [*:0]const u8 = undefined,
+};
+
+const max_tokens = 64;
+
+/// Consume one `|`, `<`, `>`, or `>>` at `index`, NUL it in the line, append a
+/// token, and advance the cursor.
+fn emitPunctuation(line: [:0]u8, index: *usize, tokens: []Token, count: *usize) bool {
+    if (count.* == tokens.len) return false;
+    const byte = line[index.*];
+    if (byte == '|') {
+        line[index.*] = 0;
+        index.* += 1;
+        tokens[count.*] = .{ .kind = .pipe };
+    } else if (byte == '<') {
+        line[index.*] = 0;
+        index.* += 1;
+        tokens[count.*] = .{ .kind = .redirect_in };
+    } else {
+        const append = index.* + 1 < line.len and line[index.* + 1] == '>';
+        line[index.*] = 0;
+        index.* += 1;
+        if (append) {
+            line[index.*] = 0;
+            index.* += 1;
         }
-        if (index >= line.len) break;
-        if (count >= abi.max_args) break;
+        tokens[count.*] = .{ .kind = if (append) .redirect_append else .redirect_out };
+    }
+    count.* += 1;
+    return true;
+}
 
-        argv[count] = line[index.. :0].ptr;
-        count += 1;
+/// Split the mutable line into NUL-terminated words and punctuation tokens.
+/// Every separator is overwritten with a NUL, so each word is safe to pass to
+/// the kernel as a C string. Punctuation terminates a word but is also emitted
+/// as its own token, which keeps `a|b` and `a>b` unambiguous.
+fn tokenize(line: [:0]u8, tokens: []Token) ?usize {
+    var count: usize = 0;
+    var index: usize = 0;
 
-        while (index < line.len and line[index] != ' ' and line[index] != '\t') : (index += 1) {}
-        if (index < line.len) {
+    while (index < line.len) {
+        const byte = line[index];
+        if (byte == ' ' or byte == '\t') {
             line[index] = 0;
             index += 1;
+            continue;
+        }
+        if (byte == '|' or byte == '<' or byte == '>') {
+            if (!emitPunctuation(line, &index, tokens, &count)) return null;
+            continue;
+        }
+
+        const start = index;
+        while (index < line.len and !isWordBreak(line[index])) : (index += 1) {}
+        const end = index;
+        if (end == line.len) {
+            if (count == tokens.len) return null;
+            tokens[count] = .{ .kind = .word, .text = line[start..end :0].ptr };
+            count += 1;
+            continue;
+        }
+
+        // Emit the word before its delimiter token, so `cat>file` becomes
+        // [cat, redirect_out, file] rather than [redirect_out, cat, file].
+        const delimiter = line[end];
+        line[end] = 0;
+        if (count == tokens.len) return null;
+        tokens[count] = .{ .kind = .word, .text = line[start..end :0].ptr };
+        count += 1;
+        line[end] = delimiter;
+
+        if (delimiter == ' ' or delimiter == '\t') {
+            line[end] = 0;
+            index = end + 1;
+        } else if (!emitPunctuation(line, &index, tokens, &count)) {
+            return null;
         }
     }
+    return count;
+}
 
-    if (count == 0) return 0;
-    const command = cstr(argv[0]);
+fn pushStage(stages: *[max_stages]Stage, stage_count: *usize, current: *Stage) bool {
+    if (current.argc == 0) return false;
+    if (stage_count.* == max_stages) return false;
+    stages[stage_count.*] = current.*;
+    stage_count.* += 1;
+    current.* = Stage{};
+    return true;
+}
 
+fn executeLine(line: [:0]u8) i32 {
+    var tokens: [max_tokens]Token = undefined;
+    const token_count = tokenize(line, &tokens) orelse return syntaxError("command too complex");
+
+    var stages: [max_stages]Stage = @splat(.{});
+    var stage_count: usize = 0;
+    var current = Stage{};
+    var index: usize = 0;
+
+    while (index < token_count) {
+        const token = tokens[index];
+        switch (token.kind) {
+            .word => {
+                if (current.argc >= abi.max_args) return syntaxError("too many arguments");
+                current.argv[current.argc] = token.text;
+                current.argc += 1;
+            },
+            .pipe => {
+                if (!pushStage(&stages, &stage_count, &current)) return syntaxError("unexpected '|'");
+            },
+            .redirect_in => {
+                index += 1;
+                if (index >= token_count or tokens[index].kind != .word) return syntaxError("missing input path");
+                if (current.input != null) return syntaxError("duplicate input redirection");
+                current.input = tokens[index].text;
+            },
+            .redirect_out, .redirect_append => {
+                index += 1;
+                if (index >= token_count or tokens[index].kind != .word) return syntaxError("missing output path");
+                if (current.output != null) return syntaxError("duplicate output redirection");
+                current.output = tokens[index].text;
+                current.append = token.kind == .redirect_append;
+            },
+        }
+        index += 1;
+    }
+
+    if (current.argc != 0) {
+        if (stage_count == max_stages) return syntaxError("too many pipeline stages");
+        stages[stage_count] = current;
+        stage_count += 1;
+    } else if (stage_count != 0) {
+        return syntaxError("unexpected end after '|'");
+    }
+    if (stage_count == 0) return 0;
+    if (stage_count == 1) return executeSingle(&stages[0]);
+    return executePipeline(stages[0..stage_count]);
+}
+
+fn isBuiltin(command: []const u8) bool {
+    return equal(command, "help") or equal(command, "echo") or equal(command, "exit");
+}
+
+fn outputFlags(append: bool) u32 {
+    return abi.open_write_only | abi.open_create | (if (append) abi.open_append else abi.open_truncate);
+}
+
+fn reportOpen(path: [*:0]const u8, error_code: i64) void {
+    print("sh: ");
+    print(cstr(path));
+    print(": error ");
+    printI(error_code);
+    print("\n");
+}
+
+fn restoreRedirects(saved_in: i64, saved_out: i64) void {
+    if (saved_in >= 0) {
+        _ = dup2(@intCast(saved_in), abi.stdin);
+        _ = close(@intCast(saved_in));
+    }
+    if (saved_out >= 0) {
+        _ = dup2(@intCast(saved_out), abi.stdout);
+        _ = close(@intCast(saved_out));
+    }
+}
+
+fn runBuiltin(stage: *const Stage) i32 {
+    const command = cstr(stage.argv[0]);
     if (equal(command, "help")) {
         print("commands: help echo exit ls cat\n");
         return 0;
     }
     if (equal(command, "echo")) {
         var arg: usize = 1;
-        while (arg < count) : (arg += 1) {
+        while (arg < stage.argc) : (arg += 1) {
             if (arg > 1) printChar(' ');
-            print(cstr(argv[arg]));
+            print(cstr(stage.argv[arg]));
         }
         printChar('\n');
         return 0;
@@ -298,14 +483,18 @@ fn executeLine(line: [:0]u8) i32 {
         exit_requested = true;
         return 0;
     }
+    return 0;
+}
 
+fn runExternal(stage: *const Stage) i32 {
+    const command = cstr(stage.argv[0]);
     var path_buffer: [abi.max_path]u8 = undefined;
     const resolved = resolveCommand(command, &path_buffer) orelse {
         print("sh: command too long\n");
         return 2;
     };
 
-    const handle = spawnProcess(resolved, argv[0..count]);
+    const handle = spawnProcessMasked(resolved, stage.argv[0..stage.argc], 0b111);
     if (handle < 0) {
         print("sh: ");
         print(command);
@@ -316,6 +505,7 @@ fn executeLine(line: [:0]u8) i32 {
     }
 
     const status = waitProcess(handle, 0);
+    if (status < 0) return 1;
     if (status != 0) {
         print("sh: ");
         print(command);
@@ -324,6 +514,179 @@ fn executeLine(line: [:0]u8) i32 {
         print("\n");
     }
     return @intCast(status);
+}
+
+fn executeSingle(stage: *const Stage) i32 {
+    var saved_in: i64 = -1;
+    var saved_out: i64 = -1;
+
+    if (stage.input) |path| {
+        const fd = openZ(path, abi.open_read_only);
+        if (fd < 0) {
+            reportOpen(path, fd);
+            return 1;
+        }
+        saved_in = dup(abi.stdin);
+        if (saved_in < 0 or dup2(@intCast(fd), abi.stdin) != abi.stdin) {
+            _ = close(@intCast(fd));
+            if (saved_in >= 0) _ = close(@intCast(saved_in));
+            return 1;
+        }
+        _ = close(@intCast(fd));
+    }
+
+    if (stage.output) |path| {
+        const fd = openZ(path, outputFlags(stage.append));
+        if (fd < 0) {
+            reportOpen(path, fd);
+            restoreRedirects(saved_in, saved_out);
+            return 1;
+        }
+        saved_out = dup(abi.stdout);
+        if (saved_out < 0 or dup2(@intCast(fd), abi.stdout) != abi.stdout) {
+            _ = close(@intCast(fd));
+            restoreRedirects(saved_in, saved_out);
+            return 1;
+        }
+        _ = close(@intCast(fd));
+    }
+
+    const status = if (isBuiltin(cstr(stage.argv[0]))) runBuiltin(stage) else runExternal(stage);
+    restoreRedirects(saved_in, saved_out);
+    return status;
+}
+
+fn executePipeline(stages: []const Stage) i32 {
+    const saved_in = dup(abi.stdin);
+    const saved_out = dup(abi.stdout);
+    if (saved_in < 0 or saved_out < 0) {
+        if (saved_in >= 0) _ = close(@intCast(saved_in));
+        if (saved_out >= 0) _ = close(@intCast(saved_out));
+        print("sh: cannot save standard descriptors\n");
+        return 1;
+    }
+
+    var handles: [max_stages]i64 = @splat(-1);
+    var spawned: usize = 0;
+    var prev_read: i64 = -1;
+    var status: i32 = 0;
+
+    var i: usize = 0;
+    while (i < stages.len) : (i += 1) {
+        const stage = &stages[i];
+        const last = i + 1 == stages.len;
+
+        if (i > 0 and stage.input != null) {
+            status = syntaxError("input redirection is only supported on the first stage");
+            break;
+        }
+        if (!last and stage.output != null) {
+            status = syntaxError("output redirection is only supported on the last stage");
+            break;
+        }
+
+        var pipe_fds: [2]u32 = undefined;
+        if (!last) {
+            if (pipeOut(&pipe_fds) != 0) {
+                print("sh: pipe failed\n");
+                status = 1;
+                break;
+            }
+        }
+
+        var setup_ok = true;
+
+        if (i == 0) {
+            if (stage.input) |path| {
+                const fd = openZ(path, abi.open_read_only);
+                if (fd < 0) {
+                    reportOpen(path, fd);
+                    setup_ok = false;
+                } else {
+                    if (dup2(@intCast(fd), abi.stdin) != abi.stdin) setup_ok = false;
+                    _ = close(@intCast(fd));
+                }
+            }
+        } else {
+            if (dup2(@intCast(prev_read), abi.stdin) != abi.stdin) setup_ok = false;
+        }
+
+        if (setup_ok) {
+            if (!last) {
+                if (dup2(pipe_fds[1], abi.stdout) != abi.stdout) setup_ok = false;
+            } else if (stage.output) |path| {
+                const fd = openZ(path, outputFlags(stage.append));
+                if (fd < 0) {
+                    reportOpen(path, fd);
+                    setup_ok = false;
+                } else {
+                    if (dup2(@intCast(fd), abi.stdout) != abi.stdout) setup_ok = false;
+                    _ = close(@intCast(fd));
+                }
+            }
+        }
+
+        if (setup_ok) {
+            const command = cstr(stage.argv[0]);
+            var path_buffer: [abi.max_path]u8 = undefined;
+            var resolved: ?[*:0]const u8 = null;
+            if (equal(command, "echo")) {
+                resolved = "/bin/echo";
+            } else if (isBuiltin(command)) {
+                print("sh: ");
+                print(command);
+                print(": builtins cannot be used in a pipeline\n");
+                status = 2;
+            } else {
+                resolved = resolveCommand(command, &path_buffer);
+                if (resolved == null) {
+                    print("sh: command too long\n");
+                    status = 2;
+                }
+            }
+
+            if (resolved) |path| {
+                const handle = spawnProcessMasked(path, stage.argv[0..stage.argc], 0b111);
+                if (handle < 0) {
+                    print("sh: ");
+                    print(command);
+                    print(": error ");
+                    printI(handle);
+                    print("\n");
+                    status = 1;
+                } else {
+                    handles[spawned] = handle;
+                    spawned += 1;
+                }
+            }
+        }
+
+        _ = dup2(@intCast(saved_in), abi.stdin);
+        _ = dup2(@intCast(saved_out), abi.stdout);
+        if (!last) _ = close(pipe_fds[1]);
+        if (i > 0 and prev_read >= 0) _ = close(@intCast(prev_read));
+
+        if (!setup_ok) {
+            if (!last) _ = close(pipe_fds[0]);
+            status = 1;
+            break;
+        }
+        prev_read = if (!last) @intCast(pipe_fds[0]) else -1;
+        if (status != 0) break;
+    }
+
+    if (prev_read >= 0) _ = close(@intCast(prev_read));
+    _ = dup2(@intCast(saved_in), abi.stdin);
+    _ = dup2(@intCast(saved_out), abi.stdout);
+    _ = close(@intCast(saved_in));
+    _ = close(@intCast(saved_out));
+
+    var index: usize = 0;
+    while (index < spawned) : (index += 1) {
+        const result = waitProcess(handles[index], 30_000);
+        if (result != 0 and status == 0) status = if (result < 0) 1 else @intCast(result);
+    }
+    return status;
 }
 
 fn resolveCommand(command: []const u8, out: *[abi.max_path]u8) ?[*:0]const u8 {
@@ -401,37 +764,56 @@ fn lsMain(argc: i32, argv: [*]const [*:0]u8) i32 {
 // ---------------------------------------------------------------------------
 
 fn catMain(argc: i32, argv: [*]const [*:0]u8) i32 {
-    if (argc < 2) {
-        print("usage: cat PATH\n");
-        return 1;
-    }
-    const path = argv[1];
+    // No path means standard input, which makes `... | cat` and `cat | cat`
+    // work without a special shell path.
+    if (argc < 2) return copyToStdout(abi.stdin);
 
-    const fd = openZ(path, abi.open_read_only);
-    if (fd < 0) {
-        print("cat: open ");
-        print(cstr(path));
-        print(": error ");
-        printI(fd);
-        print("\n");
-        return 1;
+    var status: i32 = 0;
+    var index: i32 = 1;
+    while (index < argc) : (index += 1) {
+        const path = argv[@intCast(index)];
+        const fd = openZ(path, abi.open_read_only);
+        if (fd < 0) {
+            print("cat: open ");
+            print(cstr(path));
+            print(": error ");
+            printI(fd);
+            print("\n");
+            status = 1;
+            continue;
+        }
+        if (copyToStdout(@intCast(fd)) != 0) status = 1;
+        _ = close(@intCast(fd));
     }
+    return status;
+}
 
+fn copyToStdout(fd: u32) i32 {
     var buffer: [256]u8 = undefined;
     while (true) {
-        const bytes = read(@intCast(fd), &buffer);
+        const bytes = read(fd, &buffer);
         if (bytes < 0) {
             print("cat: read: error ");
             printI(bytes);
             print("\n");
-            _ = close(@intCast(fd));
             return 1;
         }
-        if (bytes == 0) break;
+        if (bytes == 0) return 0;
         writeAll(buffer[0..@intCast(bytes)]);
     }
+}
 
-    _ = close(@intCast(fd));
+// ---------------------------------------------------------------------------
+// echo
+// ---------------------------------------------------------------------------
+
+fn echoMain(argc: i32, argv: [*]const [*:0]u8) i32 {
+    var index: i32 = 1;
+    while (index < argc) : (index += 1) {
+        if (index > 1) printChar(' ');
+        print(cstr(argv[@intCast(index)]));
+    }
+    printChar('\n');
     return 0;
 }
 
@@ -577,6 +959,262 @@ fn testFail(code: i32) noreturn {
     print("\n");
     _ = sys(abi.sys_exit, @bitCast(@as(i64, code)), 0, 0, 0, 0, 0);
     unreachable;
+}
+
+// ---------------------------------------------------------------------------
+// m23test
+// ---------------------------------------------------------------------------
+
+const m23_chunk = 128;
+const m23_chunks = 64;
+const m23_total = m23_chunk * m23_chunks;
+
+fn testM23Main() i32 {
+    print("m23: user start\n");
+
+    if (!testPipeRoundTrip()) testM23Fail(10);
+    print("m23: pipe roundtrip ok\n");
+
+    if (!testPipeEof()) testM23Fail(11);
+    print("m23: pipe eof ok\n");
+
+    if (!testPipeEpipe()) testM23Fail(12);
+    print("m23: pipe epipe ok\n");
+
+    if (!testDup2Redirect()) testM23Fail(13);
+    print("m23: dup2 redirect ok\n");
+
+    if (!testPipeBlocking()) testM23Fail(14);
+    print("m23: pipe blocking ok\n");
+
+    if (!testShellPipeline()) testM23Fail(15);
+    print("m23: shell pipeline ok\n");
+
+    if (!testShellRedirection()) testM23Fail(16);
+    print("m23: shell redirection ok\n");
+
+    print("m23: checks passed\n");
+    return 0;
+}
+
+fn testM23Fail(code: i32) noreturn {
+    print("m23: user FAILED code=");
+    printI(code);
+    print("\n");
+    _ = sys(abi.sys_exit, @bitCast(@as(i64, code)), 0, 0, 0, 0, 0);
+    unreachable;
+}
+
+fn testPipeRoundTrip() bool {
+    var fds: [2]u32 = undefined;
+    if (pipeOut(&fds) != 0) return false;
+    defer _ = close(fds[0]);
+    defer _ = close(fds[1]);
+
+    const payload = "pipe payload";
+    if (write(fds[1], payload) != @as(i64, @intCast(payload.len))) return false;
+
+    var buffer: [32]u8 = undefined;
+    const got = read(fds[0], buffer[0..]);
+    if (got != @as(i64, @intCast(payload.len))) return false;
+    return equal(buffer[0..payload.len], payload);
+}
+
+fn testPipeEof() bool {
+    var fds: [2]u32 = undefined;
+    if (pipeOut(&fds) != 0) return false;
+    if (close(fds[1]) != 0) {
+        _ = close(fds[0]);
+        return false;
+    }
+    var buffer: [8]u8 = undefined;
+    const got = read(fds[0], buffer[0..]);
+    _ = close(fds[0]);
+    return got == 0;
+}
+
+fn testPipeEpipe() bool {
+    var fds: [2]u32 = undefined;
+    if (pipeOut(&fds) != 0) return false;
+    if (close(fds[0]) != 0) {
+        _ = close(fds[1]);
+        return false;
+    }
+    const got = write(fds[1], "x");
+    _ = close(fds[1]);
+    return got == abi.error_pipe;
+}
+
+fn testDup2Redirect() bool {
+    const path = "/tmp/m23dup.txt";
+    const payload = "dup2 redirect\n";
+
+    const saved = dup(abi.stdout);
+    if (saved < 0) return false;
+
+    const fd = openZ(path, abi.open_write_only | abi.open_create | abi.open_truncate);
+    if (fd < 3) {
+        _ = close(@intCast(saved));
+        return false;
+    }
+    if (dup2(@intCast(fd), abi.stdout) != abi.stdout) {
+        _ = close(@intCast(fd));
+        _ = close(@intCast(saved));
+        return false;
+    }
+    _ = close(@intCast(fd));
+
+    writeAll(payload);
+
+    if (dup2(@intCast(saved), abi.stdout) != abi.stdout) return false;
+    _ = close(@intCast(saved));
+
+    return fileEquals(path, payload);
+}
+
+fn testPipeBlocking() bool {
+    const path = "/tmp/m23big.txt";
+
+    var fds: [2]u32 = undefined;
+    if (pipeOut(&fds) != 0) return false;
+
+    const saved_in = dup(abi.stdin);
+    if (saved_in < 0) {
+        _ = close(fds[0]);
+        _ = close(fds[1]);
+        return false;
+    }
+    if (dup2(fds[0], abi.stdin) != abi.stdin) {
+        _ = close(@intCast(saved_in));
+        _ = close(fds[0]);
+        _ = close(fds[1]);
+        return false;
+    }
+
+    const sh_argv = [_][*:0]const u8{ "sh", "-c", "cat > /tmp/m23big.txt" };
+    const handle = spawnProcessMasked("/bin/sh", &sh_argv, 0b011);
+
+    // Restore the shell-side stdin and drop our copy of the read end, so the
+    // child is the only reader. EOF still propagates when we close the writer.
+    _ = dup2(@intCast(saved_in), abi.stdin);
+    _ = close(@intCast(saved_in));
+    _ = close(fds[0]);
+
+    if (handle < 0) {
+        _ = close(fds[1]);
+        return false;
+    }
+
+    var chunk: [m23_chunk]u8 = undefined;
+    fillPattern(&chunk);
+    var written: usize = 0;
+    while (written < m23_total) : (written += m23_chunk) {
+        if (write(fds[1], &chunk) != @as(i64, @intCast(chunk.len))) {
+            _ = close(fds[1]);
+            return false;
+        }
+    }
+    _ = close(fds[1]);
+
+    if (waitProcess(handle, 10_000) != 0) return false;
+    return fileHasPattern(path, m23_total);
+}
+
+fn fillPattern(buffer: []u8) void {
+    for (buffer, 0..) |*byte, index| byte.* = 'a' + @as(u8, @intCast(index % 26));
+}
+
+fn fileHasPattern(path: [*:0]const u8, expected_len: usize) bool {
+    const fd = openZ(path, abi.open_read_only);
+    if (fd < 0) return false;
+
+    var expected: [m23_chunk]u8 = undefined;
+    fillPattern(&expected);
+    var actual: [m23_chunk]u8 = undefined;
+    var total: usize = 0;
+
+    while (total < expected_len) {
+        const got = read(@intCast(fd), &actual);
+        if (got != @as(i64, @intCast(actual.len))) {
+            _ = close(@intCast(fd));
+            return false;
+        }
+        if (!equal(&actual, &expected)) {
+            _ = close(@intCast(fd));
+            return false;
+        }
+        total += actual.len;
+    }
+    if (read(@intCast(fd), &actual) != 0) {
+        _ = close(@intCast(fd));
+        return false;
+    }
+    _ = close(@intCast(fd));
+    return true;
+}
+
+fn testShellPipeline() bool {
+    const pipeline_argv = [_][*:0]const u8{ "sh", "-c", "cat /etc/motd | cat > /tmp/m23pipe.txt" };
+    const handle = spawnProcessMasked("/bin/sh", &pipeline_argv, 0b111);
+    if (handle < 0) return false;
+    if (waitProcess(handle, 10_000) != 0) return false;
+    if (!fileEquals("/tmp/m23pipe.txt", "welcome to zig-kernel\n")) return false;
+
+    const echo_argv = [_][*:0]const u8{ "sh", "-c", "echo hi | cat > /tmp/m23echo.txt" };
+    const echo = spawnProcessMasked("/bin/sh", &echo_argv, 0b111);
+    if (echo < 0) return false;
+    if (waitProcess(echo, 10_000) != 0) return false;
+    if (!fileEquals("/tmp/m23echo.txt", "hi\n")) return false;
+
+    // Metacharacters must delimit words even without surrounding spaces.
+    const tight_argv = [_][*:0]const u8{ "sh", "-c", "echo tight|cat>/tmp/m23tight.txt" };
+    const tight = spawnProcessMasked("/bin/sh", &tight_argv, 0b111);
+    if (tight < 0) return false;
+    if (waitProcess(tight, 10_000) != 0) return false;
+    return fileEquals("/tmp/m23tight.txt", "tight\n");
+}
+
+fn testShellRedirection() bool {
+    const argv = [_][*:0]const u8{ "sh", "-c", "cat /etc/motd > /tmp/m23redir.txt" };
+    const handle = spawnProcessMasked("/bin/sh", &argv, 0b111);
+    if (handle < 0) return false;
+    if (waitProcess(handle, 10_000) != 0) return false;
+    if (!fileEquals("/tmp/m23redir.txt", "welcome to zig-kernel\n")) return false;
+
+    // Input redirection on a pipeline's first stage uses a separate setup path.
+    const input_argv = [_][*:0]const u8{ "sh", "-c", "cat < /etc/motd | cat > /tmp/m23in.txt" };
+    const input = spawnProcessMasked("/bin/sh", &input_argv, 0b111);
+    if (input < 0) return false;
+    if (waitProcess(input, 10_000) != 0) return false;
+    return fileEquals("/tmp/m23in.txt", "welcome to zig-kernel\n");
+}
+
+fn fileEquals(path: [*:0]const u8, expected: []const u8) bool {
+    const fd = openZ(path, abi.open_read_only);
+    if (fd < 0) return false;
+
+    var buffer: [512]u8 = undefined;
+    if (expected.len > buffer.len) {
+        _ = close(@intCast(fd));
+        return false;
+    }
+
+    var total: usize = 0;
+    while (total < expected.len) {
+        const want = @min(buffer.len, expected.len - total);
+        const got = read(@intCast(fd), buffer[total..][0..want]);
+        if (got <= 0) {
+            _ = close(@intCast(fd));
+            return false;
+        }
+        total += @intCast(got);
+    }
+
+    var extra: [1]u8 = undefined;
+    const trailing = read(@intCast(fd), &extra);
+    _ = close(@intCast(fd));
+    if (trailing != 0) return false;
+    return equal(buffer[0..expected.len], expected);
 }
 
 // ---------------------------------------------------------------------------

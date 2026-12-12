@@ -20,6 +20,7 @@ test {
     _ = @import("net/icmp.zig");
     _ = @import("net/ipv4.zig");
     _ = @import("net/udp.zig");
+    _ = @import("pipe_ring.zig");
 }
 
 test "host test harness works" {

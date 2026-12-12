@@ -541,6 +541,9 @@ pub const CreateOptions = struct {
     /// Allow an idle CPU to steal this task while it is ready. The task starts
     /// on `cpu` but may move; wakeups still target its current CPU.
     migratable: bool = false,
+    /// Initial descriptor table for a ring-3 task. Null gives console stdio.
+    /// The task takes ownership and releases pipe references when it finishes.
+    fds: ?fd.Table = null,
 };
 
 pub fn create(name: []const u8, entry: Entry, stack: []u8) ?*Task {
@@ -643,7 +646,7 @@ pub fn createUser(
 
     const guard = task_lock.acquire();
     defer guard.release();
-    return createUserLocked(target_cpu, name, entry, kernel_stack, pml4_phys, user_stack_top, arg, options.priority, options.joinable);
+    return createUserLocked(target_cpu, name, entry, kernel_stack, pml4_phys, user_stack_top, arg, options.priority, options.joinable, options.fds);
 }
 
 fn createUserLocked(
@@ -656,6 +659,7 @@ fn createUserLocked(
     arg: u64,
     priority: Priority,
     joinable: bool,
+    fds: ?fd.Table,
 ) ?*Task {
     const index = findSlotLocked() orelse return null;
     const top = stackTop(kernel_stack) orelse return null;
@@ -685,7 +689,7 @@ fn createUserLocked(
         .cpu = target_cpu,
         .is_idle = false,
         .migratable = false,
-        .fd_table = fd.Table.initStdio(),
+        .fd_table = fds orelse fd.Table.initStdio(),
         .brk_base = abi.heap_base,
         .brk_current = abi.heap_base,
         .brk_limit = abi.heap_base + abi.heap_size,

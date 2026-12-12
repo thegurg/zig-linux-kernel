@@ -3,7 +3,7 @@
 **Purpose:** describe what zig-kernel is, the constraints it is built under,
 which milestones are implemented, and how the source tree is organized.
 
-**Implementation status:** M0-M22 are implemented and validated through the
+**Implementation status:** M0-M23 are implemented and validated through the
 QEMU test flow. See the per-subsystem documents for the exact status of
 individual features.
 
@@ -16,7 +16,7 @@ individual features.
 | Boot path | Limine 12.9.4, UEFI, Limine boot protocol base revision 3 | [`src/limine.zig`](../../src/limine.zig) |
 | Kernel base | `0xffffffff80000000` (higher half) | [`linker.ld`](../../linker.ld) |
 | Default build | `ReleaseSafe` with LLVM (`exe.use_llvm = true`) | [`build.zig`](../../build.zig) |
-| Current version string | `0.22.0-m22` | [`src/main.zig`](../../src/main.zig) |
+| Current version string | `0.23.0-m23` | [`src/main.zig`](../../src/main.zig) |
 | Primary test platform | QEMU with KVM when available, TCG as fallback | [`tools/run.sh`](../../tools/run.sh) |
 
 ## Design constraints
@@ -70,7 +70,8 @@ individual features.
 | M19 | Legacy virtio-net polling, Ethernet/ARP/IPv4/ICMP/UDP, loopback, fixed UDP socket table, DNS client and deterministic test stub | **IMPLEMENTED** (TCP, DHCP, MSI-X, and socket syscalls are **PLANNED**) |
 | M20 | Serial shell, panic stack unwinding and per-CPU dump, lock-free cross-CPU NMI watchdog, opt-in ready-task migration, failure injection for PMM/VMM/heap, sustained mixed stress | **IMPLEMENTED** (NMI delivery, migration, and stress checks skip on a single CPU) |
 | M21 | Process-facing syscalls: per-task file descriptors over the VFS, `fstat`/`stat`/`lseek`, growable `brk` heap, anonymous private `mmap`, shared ring-3 ABI header, and a freestanding Zig userland test program | **IMPLEMENTED** |
-| M22 | Writable RAM filesystem root, read-only FAT/initramfs mounts, VFS write/create/mkdir/unlink/truncate/readdir hooks, `getdents`/`spawn`/`wait` syscalls, blocking console input, and a multicall Zig userland with an interactive shell | **IMPLEMENTED** (the RAM root is volatile; on-disk writes, `fork`/`exec`, and pipes are **PLANNED**) |
+| M22 | Writable RAM filesystem root, read-only FAT/initramfs mounts, VFS write/create/mkdir/unlink/truncate/readdir hooks, `getdents`/`spawn`/`wait` syscalls, blocking console input, and a multicall Zig userland with an interactive shell | **IMPLEMENTED** (the RAM root is volatile; on-disk writes and `fork`/`exec` are **PLANNED**) |
+| M23 | Refcounted bounded pipes, `pipe`/`dup`/`dup2` syscalls, spawn descriptor-inheritance masks, EOF/`EPIPE` semantics, and shell pipelines with `<`/`>`/`>>` redirection | **IMPLEMENTED** (signals, `SIGPIPE`, background jobs, and a fixed pipe pool are limitations) |
 
 Detailed milestone behavior is documented in the subsystem pages:
 [memory](memory.md), [CPU and interrupts](cpu-interrupts.md),
@@ -108,7 +109,8 @@ user task: private low-half PML4 + shared high half -> iretq to ring 3
            int 0x80 -> swapgs -> syscall dispatcher -> validated user copy
            fd table -> VFS/console; brk/mmap -> zero-filled user pages
 userland:  freestanding Zig + asm shim -> ET_EXEC -> process.spawn -> wait/reap
-           multicall m22.elf -> init -> sh/ls/cat -> interactive serial shell
+           multicall m22.elf -> init -> sh/ls/cat/echo -> interactive serial shell
+           shell -> pipe/dup/dup2 + spawn mask -> pipeline stages inherit fds
 storage:   RAMFS at / -> /bin + /etc + /tmp; VFS write/create/readdir hooks
            PCI -> legacy virtio-blk polling -> block layer -> FAT16/FAT32 at /fat
            Limine module -> tar -> /initramfs
@@ -132,7 +134,7 @@ shootdown after releasing the page-table lock.
 | --- | --- |
 | [`boot/limine.conf`](../../boot/limine.conf) | Limine menu and kernel path. |
 | [`linker.ld`](../../linker.ld) | Higher-half layout and page-aligned `PT_LOAD` segments. |
-| [`src/main.zig`](../../src/main.zig) | `_start`, `kmain`, panic, boot sequence, and M1c-M22 self-tests. |
+| [`src/main.zig`](../../src/main.zig) | `_start`, `kmain`, panic, boot sequence, and M1c-M23 self-tests. |
 | [`src/diagnostics.zig`](../../src/diagnostics.zig) | Panic frame-pointer stack walk and lock-free per-CPU dump written directly to COM1. |
 | [`src/shell.zig`](../../src/shell.zig) | Serial shell command dispatcher, scripted test driver, and interactive COM1 task. |
 | [`src/watchdog.zig`](../../src/watchdog.zig) | Lock-free NMI counters and LAPIC NMI delivery. |
@@ -141,15 +143,17 @@ shootdown after releasing the page-table lock.
 | [`src/console.zig`](../../src/console.zig) | Framebuffer text console with serial mirroring. |
 | [`src/font.zig`](../../src/font.zig) | 8x16 bitmap font. |
 | [`src/sched.zig`](../../src/sched.zig) | Per-CPU scheduler, priorities, deadline heaps, join, user-task creation, wait queues, mutex/condition, FPU state, idle tasks, IPIs, TLB shootdown. |
-| [`src/syscall.zig`](../../src/syscall.zig) | `int 0x80` ABI, saved-register layout, syscall dispatcher, user-pointer validation, file/directory syscalls, `spawn`/`wait`, `brk`/`mmap`. |
-| [`src/fd.zig`](../../src/fd.zig) | Per-task file descriptor table over the VFS and console, with read/write/close semantics. |
+| [`src/syscall.zig`](../../src/syscall.zig) | `int 0x80` ABI, saved-register layout, syscall dispatcher, user-pointer validation, file/directory syscalls, `spawn`/`wait`, `pipe`/`dup`/`dup2`, `brk`/`mmap`. |
+| [`src/fd.zig`](../../src/fd.zig) | Per-task descriptor table over the VFS, console, and pipes, with refcounted close, `dup`/`dup2`, and mask-based inheritance. |
+| [`src/pipe.zig`](../../src/pipe.zig) | Fixed pool of refcounted bounded pipes with EOF and `EPIPE` semantics. |
+| [`src/pipe_ring.zig`](../../src/pipe_ring.zig) | Pure wrap-aware 4 KiB ring buffer with host tests. |
 | [`src/user_abi.zig`](../../src/user_abi.zig) | Shared ring-3 syscall numbers, flags, error values, `Stat`/`Dirent`, spawn limits, and user heap/mmap layout. |
 | [`src/process.zig`](../../src/process.zig) | Process table, `spawn`/`wait`/`reap`, exit-status storage, and generation-tagged handles. |
 | [`src/user.zig`](../../src/user.zig) | General `ET_EXEC` ELF64 loader, W^X mappings, `argv`/`envp` stack builder, user virtual layout, and image teardown. |
 | [`src/user/m21.zig`](../../src/user/m21.zig) | Freestanding Zig userland program that exercises the M21 syscall ABI from ring 3. |
 | [`src/user/m21_start.S`](../../src/user/m21_start.S) | M21 entry point and C-ABI-to-`int 0x80` syscall shim. |
 | [`src/user/m21.ld`](../../src/user/m21.ld) | Multi-segment RX/RO/RW layout for the Zig userland fixture. |
-| [`src/user/m22.zig`](../../src/user/m22.zig) | Multicall userland (`init`, `sh`, `ls`, `cat`, `m22test`) and the M22 checks. |
+| [`src/user/m22.zig`](../../src/user/m22.zig) | Multicall userland (`init`, `sh`, `ls`, `cat`, `echo`, `m22test`, `m23test`), shell pipelines, and the M22/M23 checks. |
 | [`src/user/m22_start.S`](../../src/user/m22_start.S) | M22 entry point and C-ABI-to-`int 0x80` syscall shim. |
 | [`src/user/m22.ld`](../../src/user/m22.ld) | Multi-segment RX/RO/RW layout for the M22 multicall image. |
 | [`src/drivers/pci.zig`](../../src/drivers/pci.zig) | Legacy PCI configuration-space access, enumeration, BAR decoding, capability walk. |
@@ -183,7 +187,7 @@ shootdown after releasing the page-table lock.
 | [`src/arch/x86_64/port.zig`](../../src/arch/x86_64/port.zig) | Port I/O helpers (byte, word, dword). |
 | [`src/arch/x86_64/serial.zig`](../../src/arch/x86_64/serial.zig) | COM1 serial driver, including non-blocking input polling for the shell. |
 | [`src/arch/x86_64/qemu.zig`](../../src/arch/x86_64/qemu.zig) | `isa-debug-exit` helper. |
-| [`src/test_root.zig`](../../src/test_root.zig) | Host-side unit-test root. |
+| [`src/test_root.zig`](../../src/test_root.zig) | Host-side unit-test root, including the pure pipe ring. |
 | [`tools/run.sh`](../../tools/run.sh) | Build the ESP directory and launch QEMU. |
 | [`tools/build-user.sh`](../../tools/build-user.sh) | Regenerate the checked-in `src/user/demo.elf`, `src/user/proc.elf`, and Zig-built `m21.elf`/`m22.elf` fixtures. |
 | [`tools/genfont.py`](../../tools/genfont.py) | Regenerate `src/font.zig` from a system font. |

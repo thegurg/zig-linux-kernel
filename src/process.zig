@@ -15,6 +15,7 @@
 //! new edge to the documented lock order.
 
 const heap = @import("memory/heap.zig");
+const fd = @import("fd.zig");
 const sched = @import("sched.zig");
 const sync = @import("sync.zig");
 const time = @import("time.zig");
@@ -43,12 +44,20 @@ pub const Handle = struct {
     generation: u32,
 };
 
+pub const Inherit = struct {
+    table: *fd.Table,
+    mask: u64,
+};
+
 pub const SpawnOptions = struct {
     cpu: ?u32 = null,
     priority: sched.Priority = .normal,
     name: []const u8 = "user",
     argv: []const []const u8 = &.{},
     envp: []const []const u8 = &.{},
+    /// Descriptor table selected from the parent. Null gives fresh console
+    /// stdio. Pipe ends in the selection gain a reference owned by the child.
+    inherit: ?Inherit = null,
 };
 
 pub const SpawnError = user.LoadError || error{
@@ -56,6 +65,7 @@ pub const SpawnError = user.LoadError || error{
     TableFull,
     OutOfMemory,
     TaskCreationFailed,
+    InvalidInherit,
 };
 
 pub const WaitOutcome = enum { exited, timeout, invalid };
@@ -123,6 +133,12 @@ pub fn spawn(bytes: []const u8, options: SpawnOptions) SpawnError!Handle {
     const image = try user.loadProcessWith(bytes, options.argv, options.envp, .{});
     errdefer user.destroy(image.root);
 
+    var child_fds = if (options.inherit) |inherit|
+        inherit.table.select(inherit.mask) orelse return error.InvalidInherit
+    else
+        fd.Table.initStdio();
+    errdefer child_fds.closeAll();
+
     const task = sched.createUser(
         options.name,
         image.entry,
@@ -130,7 +146,7 @@ pub fn spawn(bytes: []const u8, options: SpawnOptions) SpawnError!Handle {
         image.root,
         image.stack_rsp,
         0,
-        .{ .cpu = options.cpu, .priority = options.priority, .joinable = true },
+        .{ .cpu = options.cpu, .priority = options.priority, .joinable = true, .fds = child_fds },
     ) orelse return error.TaskCreationFailed;
 
     publish(reservation, task, stack, options.name);
